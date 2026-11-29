@@ -1,4 +1,4 @@
-/* This file is part of the libmdbx amalgamated source code (v0.15.0-722-g1b4977460 at 2026-11-26T20:29:48Z).
+/* This file is part of the libmdbx amalgamated source code (v0.15.0-749-g935385aa at 2026-11-29T10:00:36Z).
  *
  * libmdbx (aka MDBX) is an extremely fast, compact, powerful, embeddedable, transactional key-value storage engine with
  * open-source code. MDBX has a specific set of properties and capabilities, focused on creating unique lightweight
@@ -593,6 +593,7 @@ typedef struct MDBX_rkl {
 
 MDBX_MAYBE_UNUSED MDBX_INTERNAL void rkl_init(rkl_t *rkl);
 MDBX_MAYBE_UNUSED MDBX_INTERNAL int rkl_reserve(rkl_t *rkl, size_t wanna_size);
+MDBX_MAYBE_UNUSED MDBX_INTERNAL __must_check_result int rkl_resize(rkl_t *rkl, size_t wanna_size);
 MDBX_MAYBE_UNUSED MDBX_INTERNAL void rkl_clear(rkl_t *rkl);
 MDBX_MAYBE_UNUSED MDBX_INTERNAL void rkl_clear_and_shrink(rkl_t *rkl);
 MDBX_MAYBE_UNUSED MDBX_INTERNAL void rkl_destroy(rkl_t *rkl);
@@ -613,6 +614,8 @@ MDBX_MAYBE_UNUSED MDBX_INTERNAL __must_check_result int rkl_push(rkl_t *rkl, con
 MDBX_MAYBE_UNUSED MDBX_INTERNAL txnid_t rkl_pop(rkl_t *rkl, const bool highest_not_lowest);
 MDBX_MAYBE_UNUSED MDBX_INTERNAL __must_check_result int rkl_merge(const rkl_t *src, rkl_t *dst, bool ignore_duplicates);
 MDBX_MAYBE_UNUSED MDBX_INTERNAL int rkl_destructive_merge(rkl_t *src, rkl_t *dst, bool ignore_duplicates);
+MDBX_MAYBE_UNUSED MDBX_INTERNAL __must_check_result int rkl_extend_solid(rkl_t *rkl, txnid_t solid_begin,
+                                                                         txnid_t solid_end, const txnid_t id);
 
 /* Итератор для rkl.
  * Обеспечивает изоляцию внутреннего устройства rkl от остального кода, чем существенно его упрощает.
@@ -655,6 +658,9 @@ MDBX_MAYBE_UNUSED MDBX_INTERNAL txl_t txl_alloc(void);
 MDBX_MAYBE_UNUSED MDBX_INTERNAL void txl_free(txl_t txl);
 
 MDBX_MAYBE_UNUSED MDBX_INTERNAL int __must_check_result txl_append(txl_t __restrict *ptxl, txnid_t id);
+
+MDBX_MAYBE_UNUSED MDBX_INTERNAL int __must_check_result txl_reserve(txl_t __restrict *__restrict ptxl,
+                                                                    const size_t wanna);
 
 MDBX_MAYBE_UNUSED MDBX_INTERNAL void txl_sort(txl_t txl);
 
@@ -2474,6 +2480,10 @@ MDBX_NOTHROW_PURE_FUNCTION MDBX_INTERNAL size_t bytes_ceil2os_bytes(const MDBX_e
 MDBX_NOTHROW_PURE_FUNCTION MDBX_INTERNAL size_t bytes_ceil2os_pgno(const MDBX_env *env, size_t bytes);
 MDBX_NOTHROW_PURE_FUNCTION MDBX_INTERNAL size_t pgno_ceil2os_bytes(const MDBX_env *env, size_t pgno);
 MDBX_NOTHROW_PURE_FUNCTION MDBX_INTERNAL pgno_t pgno_ceil2os_pgno(const MDBX_env *env, size_t pgno);
+/* the 64-bit twin of pgno_ceil2os_bytes(): takes the page-count-by-pagesize
+ * product in bytes and ceils it in 64 bits, for the size_t form would wrap
+ * exactly the over-envelope products being checked (issue #636) */
+MDBX_NOTHROW_PURE_FUNCTION MDBX_INTERNAL uint64_t pgno_ceil2os_bytes64(uint64_t bytes);
 
 MDBX_NOTHROW_PURE_FUNCTION static inline pgno_t largechunk_npages(const MDBX_env *env, size_t bytes) {
   return bytes2pgno(env, PAGEHDRSZ - 1 + bytes) + 1;
@@ -3529,7 +3539,7 @@ MDBX_INTERNAL void gc_put_destroy(gcu_t *ctx);
 /* Экспериментально: получить серию страниц точно запрошенной длины, не
  * разрывая более длинные серии. Пока этот бит не выставляется ни одним
  * вызовом (то есть ветки не исполняются), но код остаётся компилируемым и
- * проверяется white-box тестами (tests/ut/api/details_scan4seq.c). */
+ * проверяется white-box тестами (tests/ut/details/details_scan4seq.c). */
 #define ALLOC_EXACTLY 32
 
 MDBX_INTERNAL pgr_t gc_alloc_ex(const MDBX_cursor *const mc, const size_t num, uint8_t flags);
@@ -19844,10 +19854,24 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION size_t bytes_ceil2os_pgno(const MDB
   return bytes2pgno(env, bytes_ceil2os_bytes(env, bytes));
 }
 
+/* the size_t form; the 64-bit twin pgno_ceil2os_bytes64() below serves the
+ * geometry-from-db formation, whose over-envelope products would wrap in
+ * this size_t arithmetic (issue #636). */
 MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION size_t pgno_ceil2os_bytes(const MDBX_env *env, size_t pgno) {
   const size_t sys_unit =
       MDBX_ROUNDING_TO_ALLOCATION_GRANULARITY ? globals.sys_allocation_granularity : globals.sys_pagesize;
   return ceil_powerof2(pgno2bytes(env, pgno), sys_unit);
+}
+
+/* the 64-bit twin of pgno_ceil2os_bytes() above (issue #636): takes the
+ * page-count-by-pagesize product in bytes, for the geometry-from-db products
+ * are formed in 64 bits and ceil'ed through the twin - the size_t arithmetic
+ * of the original would wrap exactly the over-envelope products being
+ * checked against the host envelope. */
+MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION uint64_t pgno_ceil2os_bytes64(uint64_t bytes) {
+  const uint64_t sys_unit =
+      MDBX_ROUNDING_TO_ALLOCATION_GRANULARITY ? globals.sys_allocation_granularity : globals.sys_pagesize;
+  return (bytes + sys_unit - 1) & ~(sys_unit - 1);
 }
 
 MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION pgno_t pgno_ceil2os_pgno(const MDBX_env *env, size_t pgno) {
@@ -22328,11 +22352,15 @@ __hot int cursor_ops(MDBX_cursor *mc, MDBX_val *key, MDBX_val *data, const MDBX_
           MDBX_cursor *const mx = &mc->subcur->cursor;
           csr = cursor_seek(mx, &save_data, nullptr, MDBX_SET_RANGE);
           rc = csr.err;
+          /* copy the found value back after any successful nested seek, not
+           * only on the exact match: ops without further moves (the
+           * ..._GREATER_OR_EQUAL ones) would otherwise return the stale
+           * first multi-value of the key while positioned at the found one
+           * (issue #378) */
+          if (rc == MDBX_SUCCESS)
+            *data = save_data;
           if (csr.exact) {
             cASSERT0(mc, csr.err == MDBX_SUCCESS);
-            /* copy the found value back, ops without further moves would
-             * return the stale first multi-value otherwise */
-            *data = save_data;
             if (op == MDBX_TO_EXACT_KEY_VALUE_LESSER_THAN)
               rc = inner_prev(mx, data);
             else if (op == MDBX_TO_EXACT_KEY_VALUE_GREATER_THAN)
@@ -22392,12 +22420,17 @@ __hot int cursor_ops(MDBX_cursor *mc, MDBX_val *key, MDBX_val *data, const MDBX_
           MDBX_cursor *const mx = &mc->subcur->cursor;
           csr = cursor_seek(mx, &save_data, nullptr, MDBX_SET_RANGE);
           rc = csr.err;
+          /* the seek wrote the found value into save_data, but the user's
+           * *data still holds the first multi-value from the outer seek:
+           * copy it back after any successful nested seek, not only on the
+           * exact match - ops without further moves (the
+           * ..._GREATER_OR_EQUAL ones) would otherwise return the stale
+           * first multi-value while positioned at the found one (issue
+           * #378) */
+          if (rc == MDBX_SUCCESS)
+            *data = save_data;
           if (csr.exact) {
             cASSERT0(mc, csr.err == MDBX_SUCCESS);
-            /* the seek wrote the found value into save_data, but the user's
-             * *data still holds the first multi-value from the outer seek
-             *: ops without further moves must copy it back */
-            *data = save_data;
             if (op == MDBX_TO_PAIR_LESSER_THAN)
               rc = outer_prev(mc, key, data, MDBX_PREV);
             else if (op == MDBX_TO_PAIR_GREATER_THAN)
@@ -26487,6 +26520,34 @@ void dxb_sanitize_tail(MDBX_env *env, MDBX_txn *txn) {
 }
 #endif /* ENABLE_MEMCHECK || __SANITIZE_ADDRESS__ */
 
+/* geometry-from-db-32bit-wrap: meta_validate() bounds the page counts only
+ * by MAX_PAGENO, so the page-count-by-pagesize products may exceed the
+ * address space of a 32-bit host and would silently wrap in the size_t
+ * arithmetic, distorting the geometry or disabling the growth. Form the
+ * byte values here in 64 bits and check them against the host envelope;
+ * the over-envelope geometry is refused cleanly with MDBX_INCOMPATIBLE -
+ * the same way an EINVAL from mdbx_env_set_geometry() is reported for the
+ * other geometry incompatibilities. Both geometry-from-db branches of
+ * dxb_setup() share this formation and these limits (issue #636). */
+static int geometry_from_db_bytes(const meta_t *meta, uint64_t geo_bytes[5]) {
+  const uint64_t pagesize64 = meta->pagesize;
+  const uint64_t geo_pgno[] = {
+      meta->geometry.lower,
+      meta->geometry.now,
+      meta->geometry.upper,
+      pv2pages(meta->geometry.grow_pv),
+      pv2pages(meta->geometry.shrink_pv),
+  };
+  for (size_t i = 0; i < ARRAY_LENGTH(geo_pgno); ++i) {
+    geo_bytes[i] = geo_pgno[i] * pagesize64;
+    if (unlikely(geo_bytes[i] > (uint64_t)INTPTR_MAX)) {
+      ERROR("geometry-from-db: %" PRIu64 " bytes does not fit the address space (part %u)", geo_bytes[i], (unsigned)i);
+      return MDBX_INCOMPATIBLE;
+    }
+  }
+  return MDBX_SUCCESS;
+}
+
 __cold int dxb_setup(MDBX_env *env, const int lck_rc, const mdbx_mode_t mode_bits) {
   meta_t header;
   eASSERT0(env, !(env->flags & ENV_ACTIVE));
@@ -26583,28 +26644,13 @@ __cold int dxb_setup(MDBX_env *env, const int lck_rc, const mdbx_mode_t mode_bit
   if ((env->flags & MDBX_RDONLY)    /* readonly */
       || lck_rc != MDBX_RESULT_TRUE /* not exclusive */
       || /* recovery mode */ env->stuck_meta >= 0) {
-    /* use present params from db, but form the byte values in 64 bits:
-     * meta_validate bounds the page counts only by MAX_PAGENO, so the
-     * page-count-by-pagesize products may exceed the address space of a
-     * 32-bit host and would silently wrap there (geometry-from-db-32bit-wrap), distorting the
-     * geometry or disabling the growth. Refuse such a database cleanly
-     * instead, the same way an EINVAL from mdbx_env_set_geometry() is
-     * reported for the other geometry incompatibilities. */
-    const uint64_t pagesize64 = header.pagesize;
-    const uint64_t geo_bytes[] = {
-        (uint64_t)header.geometry.lower * pagesize64,
-        (uint64_t)header.geometry.now * pagesize64,
-        (uint64_t)header.geometry.upper * pagesize64,
-        (uint64_t)pv2pages(header.geometry.grow_pv) * pagesize64,
-        (uint64_t)pv2pages(header.geometry.shrink_pv) * pagesize64,
-    };
-    for (size_t i = 0; i < ARRAY_LENGTH(geo_bytes); ++i) {
-      if (unlikely(geo_bytes[i] > (uint64_t)INTPTR_MAX)) {
-        ERROR("geometry-from-db: %" PRIu64 " bytes does not fit the address space (part %u)", geo_bytes[i],
-              (unsigned)i);
-        return LOG_IFERR(MDBX_INCOMPATIBLE);
-      }
-    }
+    /* use present params from db: the byte values are formed in 64 bits
+     * and the over-envelope geometry is refused - see
+     * geometry_from_db_bytes() (geometry-from-db-32bit-wrap). */
+    uint64_t geo_bytes[5];
+    err = geometry_from_db_bytes(&header, geo_bytes);
+    if (unlikely(err != MDBX_SUCCESS))
+      return LOG_IFERR(err);
     err = mdbx_env_set_geometry(env, (intptr_t)geo_bytes[0], (intptr_t)geo_bytes[1], (intptr_t)geo_bytes[2],
                                 (intptr_t)geo_bytes[3], (intptr_t)geo_bytes[4], header.pagesize);
     if (unlikely(err != MDBX_SUCCESS)) {
@@ -26659,12 +26705,21 @@ __cold int dxb_setup(MDBX_env *env, const int lck_rc, const mdbx_mode_t mode_bit
     }
     ENSURE_OBJ(env, header.geometry.now >= header.geometry.first_unallocated);
   } else {
-    /* geo-params are not pre-configured by user, get current values from the meta. */
-    env->geo_in_bytes.now = pgno_ceil2os_bytes(env, header.geometry.now);
-    env->geo_in_bytes.lower = pgno_ceil2os_bytes(env, header.geometry.lower);
-    env->geo_in_bytes.upper = pgno_ceil2os_bytes(env, header.geometry.upper);
-    env->geo_in_bytes.grow = pgno_ceil2os_bytes(env, pv2pages(header.geometry.grow_pv));
-    env->geo_in_bytes.shrink = pgno_ceil2os_bytes(env, pv2pages(header.geometry.shrink_pv));
+    /* geo-params are not pre-configured by user, get current values from
+     * the meta: the same 64-bit formation and the host-envelope check as
+     * the first branch (geometry_from_db_bytes(), issue #636), then the OS
+     * granularity ceil through the pgno_ceil2os_bytes64() twin of
+     * pgno_ceil2os_bytes(), whose size_t arithmetic would wrap exactly the
+     * over-envelope products being refused. */
+    uint64_t geo_bytes[5];
+    err = geometry_from_db_bytes(&header, geo_bytes);
+    if (unlikely(err != MDBX_SUCCESS))
+      return LOG_IFERR(err);
+    env->geo_in_bytes.now = (size_t)pgno_ceil2os_bytes64(geo_bytes[1]);
+    env->geo_in_bytes.lower = (size_t)pgno_ceil2os_bytes64(geo_bytes[0]);
+    env->geo_in_bytes.upper = (size_t)pgno_ceil2os_bytes64(geo_bytes[2]);
+    env->geo_in_bytes.grow = (size_t)pgno_ceil2os_bytes64(geo_bytes[3]);
+    env->geo_in_bytes.shrink = (size_t)pgno_ceil2os_bytes64(geo_bytes[4]);
   }
 
   ENSURE_OBJ(env, env->geo_in_bytes.now >= allocated_bytes);
@@ -28746,7 +28801,7 @@ bool env_is_page_incore(MDBX_env *const env, const pgno_t pgno) {
  * `seq+1` pages) within a page-number list, plus the exact-length variant used
  * by the experimental ALLOC_EXACTLY allocation mode. Extracted verbatim from
  * gc-get.c (2026-11, verification campaign) to allow standalone white-box
- * testing (tests/ut/api/details_scan4seq.c). Requires essentials.h (pgno_t,
+ * testing (tests/ut/details/details_scan4seq.c). Requires essentials.h (pgno_t,
  * ptr_disp, clz_uintptr, ASSERT, arm_neon.h/immintrin via preface.h) and pnl.h. */
 
 MDBX_MAYBE_UNUSED __hot static pgno_t *scan4seq_fallback(pgno_t *range, const size_t len, const size_t seq) {
@@ -39227,7 +39282,7 @@ void rkl_destructive_move(rkl_t *src, rkl_t *dst) {
   rkl_init(src);
 }
 
-static int rkl_resize(rkl_t *rkl, size_t wanna_size) {
+int rkl_resize(rkl_t *rkl, size_t wanna_size) {
   /* Девиантное предусловие вызывающего: в probe-сборке может быть снято,
    * чтобы достичь ветки "unable shrink" (MDBX_PROBLEM) ниже. */
   DEV_ASSERT_T("rkl:resize:wanna_gt_length", wanna_size > rkl->list_length);
@@ -39361,7 +39416,7 @@ static inline txnid_t after_cut(rkl_t *rkl, const txnid_t out) {
   return out;
 }
 
-static int extend_solid(rkl_t *rkl, txnid_t solid_begin, txnid_t solid_end, const txnid_t id) {
+int rkl_extend_solid(rkl_t *rkl, txnid_t solid_begin, txnid_t solid_end, const txnid_t id) {
   if (rkl->list_length) {
     const txnid_t *i = rkl_bsearch(rkl->list, rkl->list_length, id);
     const txnid_t *const end = rkl->list + rkl->list_length;
@@ -39405,15 +39460,15 @@ int rkl_push(rkl_t *rkl, const txnid_t id) {
 
   if (rkl->solid_begin >= rkl->solid_end) {
     /* непрерывный интервал пуст */
-    return extend_solid(rkl, id, id + 1, id);
+    return rkl_extend_solid(rkl, id, id + 1, id);
   } else if (id < rkl->solid_begin) {
     if (known_continuous || id + 1 == rkl->solid_begin)
       /* id примыкает к solid_begin */
-      return extend_solid(rkl, id, rkl->solid_end, id);
+      return rkl_extend_solid(rkl, id, rkl->solid_end, id);
   } else if (id >= rkl->solid_end) {
     if (known_continuous || id == rkl->solid_end)
       /* id примыкает к solid_end */
-      return extend_solid(rkl, rkl->solid_begin, id + 1, id);
+      return rkl_extend_solid(rkl, rkl->solid_begin, id + 1, id);
   } else {
     /* id входит в интервал между solid_begin и solid_end, т.е. подан дубликат */
     return MDBX_RESULT_TRUE;
@@ -43533,7 +43588,7 @@ void txl_free(txl_t txl) {
     osal_free(txl - 1);
 }
 
-static int txl_reserve(txl_t __restrict *__restrict ptxl, const size_t wanna) {
+int txl_reserve(txl_t __restrict *__restrict ptxl, const size_t wanna) {
   const size_t allocated = txl_alloclen(*ptxl);
   ASSERT(txl_size(*ptxl) <= txl_max && txl_alloclen(*ptxl) >= txl_size(*ptxl));
   if (likely(allocated >= wanna))
@@ -46405,10 +46460,10 @@ __dll_export
         0,
         15,
         0,
-        722,
+        749,
         "", /* pre-release suffix of SemVer
-                                        0.15.0.722 */
-        {"2026-11-26T20:29:48Z", "3a205ca5f867f55d3643e061824795cda8df6b11", "1b4977460b24e3f259134c6689aa25d59d9fb030", "v0.15.0-722-g1b4977460"},
+                                        0.15.0.749 */
+        {"2026-11-29T10:00:36Z", "6eb12ce01ea73aba5bc4adf798a8ca144b3e6532", "935385aae2baab90749dc4e6da5910a739a6f889", "v0.15.0-749-g935385aa"},
         sourcery};
 
 __dll_export
