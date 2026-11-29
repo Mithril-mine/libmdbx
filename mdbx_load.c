@@ -17,7 +17,7 @@
 /// \copyright SPDX-License-Identifier: Apache-2.0
 /// \author Леонид Юрьев aka Leonid Yuriev <leo@yuriev.ru> \date 2015-2026
 
-#define MDBX_BUILD_SOURCERY 291b1faa50109180f7cbd2f6d144dcf7b5b545e6ae3ada35e00c010d7d0d1efa_v0_13_12_220_g33151ae6
+#define MDBX_BUILD_SOURCERY 27e8182a692a1087151abc612f1658fab080510231e10c55fefe433482e028cd_v0_13_12_318_gbe378709
 
 #define LIBMDBX_INTERNALS
 #define MDBX_DEPRECATED
@@ -1060,24 +1060,6 @@ typedef struct iov_ctx iov_ctx_t;
 #include <sys/cachectl.h>
 #endif
 
-MDBX_MAYBE_UNUSED static inline void osal_compiler_barrier(void) {
-#if defined(__clang__) || defined(__GNUC__)
-  __asm__ __volatile__("" ::: "memory");
-#elif defined(_MSC_VER)
-  _ReadWriteBarrier();
-#elif defined(__INTEL_COMPILER) /* LY: Intel Compiler may mimic GCC and MSC */
-  __memory_barrier();
-#elif defined(__SUNPRO_C) || defined(__sun) || defined(sun)
-  __compiler_barrier();
-#elif (defined(_HPUX_SOURCE) || defined(__hpux) || defined(__HP_aCC)) && (defined(HP_IA64) || defined(__ia64))
-  _Asm_sched_fence(/* LY: no-arg meaning 'all expect ALU', e.g. 0x3D3D */);
-#elif defined(_AIX) || defined(__ppc__) || defined(__powerpc__) || defined(__ppc64__) || defined(__powerpc64__)
-  __fence();
-#else
-#error "Could not guess the kind of compiler, please report to us."
-#endif
-}
-
 MDBX_MAYBE_UNUSED static inline void osal_memory_barrier(void) {
 #ifdef MDBX_HAVE_C11ATOMICS
   atomic_thread_fence(memory_order_seq_cst);
@@ -1105,6 +1087,75 @@ MDBX_MAYBE_UNUSED static inline void osal_memory_barrier(void) {
   __lwsync();
 #else
 #error "Could not guess the kind of compiler, please report to us."
+#endif
+}
+
+MDBX_MAYBE_UNUSED static inline void osal_fence_full(void) {
+#ifdef MDBX_HAVE_C11ATOMICS
+  atomic_thread_fence(memory_order_seq_cst);
+#elif defined(__ATOMIC_SEQ_CST)
+#ifdef __clang__
+  __c11_atomic_thread_fence(__ATOMIC_SEQ_CST);
+#else
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+#elif defined(__clang__) || defined(__GNUC__)
+  __sync_synchronize();
+#elif defined(_WIN32) || defined(_WIN64)
+  MemoryBarrier();
+#elif defined(__INTEL_COMPILER) /* LY: Intel Compiler may mimic GCC and MSC */
+#if defined(__ia32__)
+  _mm_mfence();
+#else
+  __mf();
+#endif
+#elif defined(__SUNPRO_C) || defined(__sun) || defined(sun)
+  __machine_rw_barrier();
+#elif (defined(_HPUX_SOURCE) || defined(__hpux) || defined(__HP_aCC)) && (defined(HP_IA64) || defined(__ia64))
+  _Asm_mf();
+#elif defined(_AIX) || defined(__ppc__) || defined(__powerpc__) || defined(__ppc64__) || defined(__powerpc64__)
+  __lwsync();
+#else
+#error "Could not guess the kind of compiler, please report to us."
+#endif
+}
+
+/* A consumer (acquire-side) fence: no later load/store may be reordered
+ * before the prior reads. Must be applied after the access being ordered. */
+MDBX_MAYBE_UNUSED static inline void osal_fence_consumer(void) {
+#ifdef MDBX_HAVE_C11ATOMICS
+  atomic_thread_fence(memory_order_acquire);
+#elif defined(__ATOMIC_ACQUIRE) && (defined(__clang__) || defined(__GNUC__))
+#ifdef __clang__
+  __c11_atomic_thread_fence(__ATOMIC_ACQUIRE);
+#else
+  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
+#elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+  /* TSO: acquire ordering only requires the compiler barrier */
+  _ReadWriteBarrier();
+#else
+  osal_fence_full();
+#endif
+}
+
+/* A producer (release-side) fence: no earlier load/store may be reordered
+ * after the subsequent writes. Must be applied before the access being
+ * ordered. */
+MDBX_MAYBE_UNUSED static inline void osal_fence_producer(void) {
+#ifdef MDBX_HAVE_C11ATOMICS
+  atomic_thread_fence(memory_order_release);
+#elif defined(__ATOMIC_RELEASE) && (defined(__clang__) || defined(__GNUC__))
+#ifdef __clang__
+  __c11_atomic_thread_fence(__ATOMIC_RELEASE);
+#else
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+#elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+  /* TSO: release ordering only requires the compiler barrier */
+  _ReadWriteBarrier();
+#else
+  osal_fence_full();
 #endif
 }
 
@@ -1221,6 +1272,11 @@ typedef wchar_t pathchar_t;
 #else
 typedef char pathchar_t;
 #define MDBX_PRIsPATH "s"
+
+/* No direct I/O: osal_openfile() then skips setting it, with no conditional at the call site. */
+#ifndef O_DIRECT
+#define O_DIRECT 0
+#endif /* O_DIRECT */
 #endif
 
 MDBX_MAYBE_UNUSED static inline bool osal_yield(void) {
@@ -1476,6 +1532,10 @@ MDBX_INTERNAL int osal_fastmutex_destroy(osal_fastmutex_t *fastmutex);
 MDBX_INTERNAL int osal_pwritev(mdbx_filehandle_t fd, struct iovec *iov, size_t sgvcnt, uint64_t offset);
 MDBX_INTERNAL int osal_pread(mdbx_filehandle_t fd, void *buf, size_t count, uint64_t offset);
 MDBX_INTERNAL int osal_pwrite(mdbx_filehandle_t fd, const void *buf, size_t count, uint64_t offset);
+/* Auxiliary (stub) writes routed through the handle that owns the per-txn body
+ * lock; see the comment at the definitions in osal.c. */
+MDBX_INTERNAL int osal_dxb_write_stub(const MDBX_env *env, const void *buf, size_t bytes, uint64_t offset);
+MDBX_INTERNAL int osal_dxb_write_stubv(const MDBX_env *env, struct iovec *iov, size_t sgvcnt, uint64_t offset);
 MDBX_INTERNAL int osal_write(mdbx_filehandle_t fd, const void *buf, size_t count);
 
 MDBX_INTERNAL int osal_thread_create(osal_thread_t *thread, THREAD_RESULT(THREAD_CALL *start_routine)(void *),
@@ -1519,6 +1579,13 @@ MDBX_MAYBE_UNUSED static inline bool osal_isdirsep(pathchar_t c) {
 MDBX_INTERNAL bool osal_pathequal(const pathchar_t *l, const pathchar_t *r, size_t len);
 MDBX_INTERNAL pathchar_t *osal_fileext(const pathchar_t *pathname, size_t len);
 MDBX_INTERNAL int osal_fileexists(const pathchar_t *pathname);
+MDBX_MAYBE_UNUSED MDBX_NOTHROW_CONST_FUNCTION static inline bool osal_is_pathname_absent_error(int err) {
+#if defined(_WIN32) || defined(_WIN64)
+  return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+#else
+  return err == ENOENT || err == ENOTDIR;
+#endif
+}
 MDBX_INTERNAL int osal_openfile(const enum osal_openfile_purpose purpose, const MDBX_env *env,
                                 const pathchar_t *pathname, mdbx_filehandle_t *fd, mdbx_mode_t unix_mode_bits);
 MDBX_INTERNAL int osal_closefile(mdbx_filehandle_t fd);
@@ -1529,6 +1596,17 @@ MDBX_INTERNAL int osal_removefile(const pathchar_t *pathname);
 MDBX_INTERNAL int osal_removedirectory(const pathchar_t *pathname);
 MDBX_INTERNAL int osal_is_pipe(mdbx_filehandle_t fd);
 MDBX_INTERNAL int osal_lockfile(mdbx_filehandle_t fd, bool wait);
+
+/* A removal refused only because another process still has the file open (Windows); never on POSIX. */
+MDBX_MAYBE_UNUSED MDBX_NOTHROW_CONST_FUNCTION static inline bool osal_is_sharing_violation_error(int err) {
+#if defined(_WIN32) || defined(_WIN64)
+  return err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION;
+#else
+  /* LY: Legacy/Bogus NFS lock-managers could return EACCES in such cases.
+   * However, we need to move forward, not tinker with old, problematic systems. */
+  return err == EAGAIN || err == EBUSY || (EWOULDBLOCK != EAGAIN && err == EWOULDBLOCK) || err == EDEADLK;
+#endif
+}
 
 #define MMAP_OPTION_SETLENGTH 1
 #define MMAP_OPTION_SEMAPHORE 2
@@ -1929,26 +2007,57 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #define MDBX_LOCKING MDBX_LOCKING_WIN32FILES
 #else
 #ifndef MDBX_LOCKING
-#if defined(_POSIX_THREAD_PROCESS_SHARED) && _POSIX_THREAD_PROCESS_SHARED >= 200112L && !defined(__FreeBSD__)
-
+#if defined(_POSIX_THREAD_PROCESS_SHARED) && _POSIX_THREAD_PROCESS_SHARED >= 200112L
+#if !defined(__FreeBSD__)
 /* Some platforms define the EOWNERDEAD error code even though they
- * don't support Robust Mutexes. If doubt compile with -MDBX_LOCKING=2001. */
+ * don't support Robust Mutexes. Without robust mutexes there is no
+ * recovery from a dead lock owner: a crashed writer strands the
+ * write-lock for all other processes, and a non-robust PI mutex even
+ * makes glibc abort or hang for its new waiters. Therefore the System
+ * V semaphores are preferred as the fallback: SEM_UNDO releases them
+ * on a process death and the owner's pid stays detectable in the lock
+ * word. The POSIX-2001 mutexes remain available opt-in, for the setups
+ * where the System V IPC is unusable, but they provide no dead-writer
+ * recovery ([#565](https://github.com/Mithril-mine/libmdbx-devel/issues/565)). */
 #if defined(EOWNERDEAD) && _POSIX_THREAD_PROCESS_SHARED >= 200809L &&                                                  \
     ((defined(_POSIX_THREAD_ROBUST_PRIO_INHERIT) && _POSIX_THREAD_ROBUST_PRIO_INHERIT > 0) ||                          \
      (defined(_POSIX_THREAD_ROBUST_PRIO_PROTECT) && _POSIX_THREAD_ROBUST_PRIO_PROTECT > 0) ||                          \
-     defined(PTHREAD_MUTEX_ROBUST) || defined(PTHREAD_MUTEX_ROBUST_NP)) &&                                             \
-    (!defined(__GLIBC__) || __GLIBC_PREREQ(2, 10) /* troubles with Robust mutexes before 2.10 */) &&                   \
+     defined(PTHREAD_MUTEX_ROBUST) || defined(PTHREAD_MUTEX_ROBUST_NP)) &&                                            \
+    (!defined(__GLIBC__) || __GLIBC_PREREQ(2, 10) /* troubles with Robust mutexes before 2.10 */) &&                  \
     !defined(__OHOS__) /* Harmony OS doesn't support robust mutexes at the end of 2025 */
 #define MDBX_LOCKING MDBX_LOCKING_POSIX2008
-#else
+#elif defined(__ANDROID_API__) || defined(ANDROID) || defined(__BIONIC__) || defined(__APPLE__)
+/* Bionic: the System V semaphore declarations are hidden before the API
+ * level 24 (the NDK's CMake toolchain defaults to an API below it), and
+ * the System V IPC is not available to applications on Android at all.
+ * Darwin: has no robust mutexes at all, so this branch is reached on
+ * every macOS build, and the System V fallback breaks the locking flavors
+ * without giving the dead-owner recovery there.
+ * For both platforms the POSIX-2001 mutexes remain the fallback, as they
+ * were before the SYSV-fallback change, with their dead-owner limitation
+ * ([#565](https://github.com/Mithril-mine/libmdbx-devel/issues/565)) accepted as the platform-specific trade-off. */
 #define MDBX_LOCKING MDBX_LOCKING_POSIX2001
+#else
+#define MDBX_LOCKING MDBX_LOCKING_SYSV
 #endif
-#elif defined(__sun) || defined(__SVR4) || defined(__svr4__) ||                                                        \
-    (defined(_POSIX_SEMAPHORES) && _POSIX_SEMAPHORES >= 200112L &&                                                     \
-     !defined(__OpenBSD__)) /* OpenBSD's sem_init() always fails with EPERM on pshared */
-/* Prefer POSIX shared anonymous semaphores (POSIX1988) over the legacy System V IPC
- * (SysV) whenever the platform provides process-shared semaphores, e.g. FreeBSD and
- * NetBSD where the pthread process-shared primitives are not usable but POSIX are. */
+#else /* FreeBSD: the __GLIBC_PREREQ() macro is unavailable there, so the robust check is separate. */
+/* The process-shared robust mutexes are supported since 11.0 (2016): the kernel
+ * maintains the per-thread umtx robust lists and performs the dead-owner recovery
+ * in the shared memory by itself. Without the robust attribute the mutexes hang
+ * forever on a dead owner, so SysV is the only safe fallback. */
+#if defined(EOWNERDEAD) && _POSIX_THREAD_PROCESS_SHARED >= 200809L &&                                                  \
+    (defined(_POSIX_THREAD_ROBUST_PRIO_INHERIT) || defined(_POSIX_THREAD_ROBUST_PRIO_PROTECT) ||                       \
+     defined(PTHREAD_MUTEX_ROBUST) || defined(PTHREAD_MUTEX_ROBUST_NP))
+#define MDBX_LOCKING MDBX_LOCKING_POSIX2008
+#else
+#define MDBX_LOCKING MDBX_LOCKING_SYSV
+#endif
+#endif
+#elif defined(__sun) || defined(__SVR4) || defined(__svr4__) || defined(__HAIKU__)
+/* POSIX shared anonymous semaphores (POSIX1988) cannot detect a dead lock owner,
+ * while System V IPC (SysV) can: SEM_UNDO releases the semaphore and the owner's
+ * pid stays in the lock word. Solaris/SVR4 and Haiku keep POSIX1988 as before,
+ * so their lock-file format does not change. */
 #define MDBX_LOCKING MDBX_LOCKING_POSIX1988
 #else
 #define MDBX_LOCKING MDBX_LOCKING_SYSV
@@ -3491,6 +3600,7 @@ static bool valbool(char *line, const char *item, bool *value) {
 /*----------------------------------------------------------------------------*/
 
 static char *subname = nullptr;
+static const char *forced_subname = nullptr /* `-s`, takes priority over `database=` */;
 static int dbi_flags;
 static uint64_t sequence;
 static MDBX_canary canary;
@@ -3518,23 +3628,108 @@ flagbit dbflags[] = {{MDBX_REVERSEKEY, S("reversekey")}, {MDBX_DUPSORT, S("dupli
                      {MDBX_DUPFIXED, S("dupfix")},       {MDBX_INTEGERDUP, S("integerdup")},
                      {MDBX_REVERSEDUP, S("reversedup")}, {0, 0, nullptr}};
 
+/* A byte that cannot occur inside a well-formed dump line: the bytevalue
+ * format is hex only and the print format escapes everything outside
+ * isprint(), so a raw control byte is always a malformed line. */
+#define LINE_SENTINEL '\x01'
+
+/* fgets() stops at an embedded NUL byte and hides the tail of the physical
+ * line from every strlen()-based consumer, silently swallowing it:
+ * a dump line " \0JUNK" loaded as the empty value with the rest dropped,
+ * and `database=na\0me` created the table `na`. To make the exact amount
+ * read by fgets() recoverable, the untouched buffer tail is pre-filled with
+ * the sentinel byte (line_sentinel_fill()); every fetched fragment is then
+ * verified to be NUL-free and to end exactly at the terminator written by
+ * fgets() itself (line_fetched_length()). */
+static void line_sentinel_fill(char *line, size_t capacity, size_t from) {
+  memset(line + from, LINE_SENTINEL, capacity - from);
+}
+
+static int line_fetched_length(const char *line, size_t capacity, size_t *fetched) {
+  const char *const sentinel = memchr(line, LINE_SENTINEL, capacity);
+  if (unlikely(sentinel == line))
+    /* a raw control byte right at the fragment start */
+    goto badline;
+  /* no sentinel left: fgets() filled the whole buffer, the line continues */
+  const size_t len = (sentinel == nullptr) ? capacity - 1 : (size_t)(sentinel - line) - 1;
+  if (unlikely(memchr(line, 0, len) != nullptr))
+    /* an embedded NUL: fgets() stopped at it, the line tail is untrusted */
+    goto badline;
+  if (unlikely(sentinel != nullptr && line[len] != 0))
+    /* not the fgets() terminator: a raw control byte mimics the sentinel */
+    goto badline;
+  *fetched = len;
+  return MDBX_SUCCESS;
+
+badline:
+  if (!quiet)
+    fprintf(stderr, "%s: line %" PRIiSIZE ": NUL or control byte inside the line\n", prog, lineno);
+  return MDBX_ENODATA;
+}
+
 static int readhdr(void) {
   /* reset parameters */
   if (subname) {
     free(subname);
     subname = nullptr;
   }
+  if (forced_subname) {
+    subname = osal_strdup(forced_subname);
+    if (!subname) {
+      if (!quiet)
+        perror("strdup()");
+      exit(EXIT_FAILURE);
+    }
+  }
   dbi_flags = 0;
   sequence = 0;
 
+  const size_t lineno_at_start = lineno;
   while (true) {
     errno = 0;
-    if (fgets(dbuf.iov_base, (int)dbuf.iov_len, stdin) == nullptr)
+    line_sentinel_fill(dbuf.iov_base, dbuf.iov_len, 0);
+    if (fgets(dbuf.iov_base, (int)dbuf.iov_len, stdin) == nullptr) {
+      if (lineno != lineno_at_start) {
+        /* the input ended in the middle of a table's header: a truncated dump */
+        if (!quiet)
+          fprintf(stderr, "%s: line %" PRIiSIZE ": unexpected end of input (dump truncated)\n", prog, lineno);
+        return MDBX_ENODATA;
+      }
       return errno ? errno : EOF;
+    }
     if (user_break)
       return MDBX_EINTR;
 
     lineno++;
+
+    size_t len;
+    int err = line_fetched_length(dbuf.iov_base, dbuf.iov_len, &len);
+    if (unlikely(err != MDBX_SUCCESS))
+      return err;
+
+    /* A full buffer without a newline: the line is longer, e.g. a long table name. */
+    while (len + 1 == dbuf.iov_len && ((char *)dbuf.iov_base)[len - 1] != '\n') {
+      char *const line = osal_realloc(dbuf.iov_base, dbuf.iov_len * 2);
+      if (!line) {
+        if (!quiet)
+          fprintf(stderr, "%s: line %" PRIiSIZE ": out of memory, line too long\n", prog, lineno);
+        return MDBX_ENOMEM;
+      }
+      dbuf.iov_base = line;
+      dbuf.iov_len *= 2;
+      /* keep the line terminated in case the fgets() below hits EOF */
+      line[len] = 0;
+      line_sentinel_fill(line, dbuf.iov_len, len + 1);
+      errno = 0;
+      if (fgets(line + len, (int)(dbuf.iov_len - len), stdin) == nullptr)
+        break;
+      size_t more;
+      err = line_fetched_length(line + len, dbuf.iov_len - len, &more);
+      if (unlikely(err != MDBX_SUCCESS))
+        return err;
+      len += more;
+    }
+
     uint64_t u64;
 
     if (valnum(dbuf.iov_base, "VERSION", &u64)) {
@@ -3578,7 +3773,8 @@ static int readhdr(void) {
 
     str = valstr(dbuf.iov_base, "database");
     if (str) {
-      if (*str) {
+      /* `-s` wins over `database=`; an empty value names the table whose name is the empty string */
+      if (!forced_subname) {
         if (tool_name_has_control(str)) {
           if (!quiet)
             fprintf(stderr, "%s: line %" PRIiSIZE ": invalid database name containing control characters\n", prog,
@@ -3764,12 +3960,19 @@ __hot static int readline(MDBX_val *out, MDBX_val *buf) {
       return badend();
     }
   }
+  line_sentinel_fill(buf->iov_base, buf->iov_len, 0);
+  errno = 0;
   if (fgets(buf->iov_base, (int)buf->iov_len, stdin) == nullptr)
     return errno ? errno : EOF;
   lineno++;
 
+  size_t fetched;
+  int err = line_fetched_length(buf->iov_base, buf->iov_len, &fetched);
+  if (unlikely(err != MDBX_SUCCESS))
+    return err;
+
   c1 = buf->iov_base;
-  len = strlen((char *)c1);
+  len = fetched;
   l2 = len;
 
   /* Is buffer too short? */
@@ -3782,12 +3985,16 @@ __hot static int readline(MDBX_val *out, MDBX_val *buf) {
     }
     c1 = buf->iov_base;
     c1 += l2;
+    line_sentinel_fill((char *)c1, buf->iov_len + 1, 0);
     errno = 0;
     if (fgets((char *)c1, (int)buf->iov_len + 1, stdin) == nullptr)
       return errno ? errno : EOF;
     buf->iov_len *= 2;
-    len = strlen((char *)c1);
-    l2 += len;
+    size_t more;
+    err = line_fetched_length((char *)c1, buf->iov_len + 1, &more);
+    if (unlikely(err != MDBX_SUCCESS))
+      return err;
+    l2 += more;
   }
   c1 = c2 = buf->iov_base;
   len = l2;
@@ -3800,7 +4007,7 @@ __hot static int readline(MDBX_val *out, MDBX_val *buf) {
         if (c2[1] == '\\') {
           *c1++ = '\\';
         } else {
-          if (c2 + 3 > end || !isxdigit(c2[1]) || !isxdigit(c2[2]))
+          if (c2 + 3 > end || !isxdigit((unsigned char)c2[1]) || !isxdigit((unsigned char)c2[2]))
             return badend();
           *c1++ = (char)unhex(++c2);
         }
@@ -3815,7 +4022,7 @@ __hot static int readline(MDBX_val *out, MDBX_val *buf) {
     if (len & 1)
       return badend();
     while (c2 < end) {
-      if (!isxdigit(*c2) || !isxdigit(c2[1]))
+      if (!isxdigit((unsigned char)*c2) || !isxdigit((unsigned char)c2[1]))
         return badend();
       *c1++ = (char)unhex(c2);
       c2 += 2;
@@ -3901,6 +4108,7 @@ int main(int argc, char *argv[]) {
       envflags |= MDBX_NOSUBDIR;
       break;
     case 's':
+      forced_subname = optarg;
       subname = osal_strdup(optarg);
       break;
     case 'N':
@@ -4011,11 +4219,14 @@ int main(int argc, char *argv[]) {
                                 (intptr_t)envinfo.mi_geo.shrink,
                                 envinfo.mi_dxb_pagesize ? (intptr_t)envinfo.mi_dxb_pagesize : -1);
   } else if (envinfo.mi_mapsize) {
-    if (envinfo.mi_mapsize > MAX_MAPSIZE) {
+    const size_t mmap_limit = mdbx_limits_dbsize_max(envinfo.mi_dxb_pagesize ? (intptr_t)envinfo.mi_dxb_pagesize : -1);
+    if (envinfo.mi_mapsize > mmap_limit) {
+      err = MDBX_TOO_LARGE;
       if (!quiet)
         fprintf(stderr,
-                "Database size is too large for current system (mapsize=%" PRIu64 " is great than system-limit %zu)\n",
-                envinfo.mi_mapsize, (size_t)MAX_MAPSIZE);
+                "Database size is too large for current system (mapsize=%" PRIu64
+                " is greater than current system-limit %zu)\n",
+                envinfo.mi_mapsize, mmap_limit);
       goto bailout;
     }
     err = mdbx_env_set_geometry(env, (intptr_t)envinfo.mi_mapsize, (intptr_t)envinfo.mi_mapsize,
@@ -4080,12 +4291,83 @@ int main(int argc, char *argv[]) {
       goto bailout;
     }
 
+    /* Purge before the sequence is read and restored: a purge resets it. With `-s` every section loads into the
+     * same table, so it is purged only once. */
+    if (purge) {
+      if (subname) {
+        err = mdbx_drop(txn, dbi, false);
+        if (unlikely(err != MDBX_SUCCESS)) {
+          error("mdbx_drop", err);
+          goto bailout;
+        }
+      } else {
+        /* The MAIN section of a multi-table dump carries only the raw
+         * records: the named tables' descriptors are MAIN records too, so
+         * mdbx_drop() refuses MAIN while any named table exists, and a real
+         * drop would also destroy the tables loaded by the earlier sections
+         * (that is how -p failed with MDBX_INCOMPATIBLE on the trailing MAIN
+         * section of every multi-table dump, leaving a partial load).
+         * Purge the raw remainder instead: delete every MAIN record that
+         * does not name a table, using the same ACCEDE probe mdbx_dump
+         * uses to split a database into sections. */
+        /* The probes bind a dbi slot per probed key and log a NOTICE for
+         * every raw record that merely looks like a table name; raise the
+         * threshold for the scan so the purge stays silent. */
+        if (!quiet)
+          mdbx_setup_debug(MDBX_LOG_WARN, MDBX_DBG_DONTCHANGE, MDBX_LOGGER_DONTCHANGE);
+        MDBX_cursor *purge_cursor;
+        err = mdbx_cursor_open(txn, dbi, &purge_cursor);
+        if (unlikely(err != MDBX_SUCCESS)) {
+          error("mdbx_cursor_open", err);
+          goto bailout;
+        }
+        MDBX_val purge_key;
+        err = mdbx_cursor_get(purge_cursor, &purge_key, nullptr, MDBX_FIRST);
+        while (err == MDBX_SUCCESS) {
+          if (user_break) {
+            err = MDBX_EINTR;
+            break;
+          }
+          MDBX_dbi named_dbi;
+          const int probe_rc = mdbx_dbi_open_ex2(txn, &purge_key, MDBX_DB_ACCEDE, &named_dbi, nullptr, nullptr);
+          if (probe_rc != MDBX_INCOMPATIBLE) {
+            /* a table descriptor (or a probe error): never a raw record */
+            if (unlikely(probe_rc != MDBX_SUCCESS)) {
+              err = probe_rc;
+              break;
+            }
+            /* release the slot so a long MAIN section cannot exhaust maxdbs */
+            mdbx_dbi_close(env, named_dbi);
+            err = mdbx_cursor_get(purge_cursor, &purge_key, nullptr, MDBX_NEXT);
+            continue;
+          }
+          err = mdbx_cursor_del(purge_cursor, 0);
+          if (unlikely(err != MDBX_SUCCESS))
+            break;
+          err = mdbx_cursor_get(purge_cursor, &purge_key, nullptr, MDBX_NEXT);
+        }
+        if (err == MDBX_NOTFOUND)
+          err = MDBX_SUCCESS;
+        mdbx_cursor_close(purge_cursor);
+        if (!quiet)
+          mdbx_setup_debug(MDBX_LOG_NOTICE, MDBX_DBG_DONTCHANGE, MDBX_LOGGER_DONTCHANGE);
+        if (unlikely(err != MDBX_SUCCESS)) {
+          if (err != MDBX_EINTR)
+            error("purge-maindb", err);
+          goto bailout;
+        }
+      }
+      if (forced_subname)
+        purge = false;
+    }
+
     uint64_t present_sequence;
     err = mdbx_dbi_sequence(txn, dbi, &present_sequence, 0);
     if (unlikely(err != MDBX_SUCCESS)) {
       error("mdbx_dbi_sequence", err);
       goto bailout;
     }
+
     if (present_sequence > sequence) {
       if (!quiet)
         fprintf(stderr, "present sequence for '%s' value (%" PRIu64 ") is greater than loaded (%" PRIu64 ")\n",
@@ -4097,14 +4379,6 @@ int main(int argc, char *argv[]) {
       err = mdbx_dbi_sequence(txn, dbi, nullptr, sequence - present_sequence);
       if (unlikely(err != MDBX_SUCCESS)) {
         error("mdbx_dbi_sequence", err);
-        goto bailout;
-      }
-    }
-
-    if (purge) {
-      err = mdbx_drop(txn, dbi, false);
-      if (unlikely(err != MDBX_SUCCESS)) {
-        error("mdbx_drop", err);
         goto bailout;
       }
     }
@@ -4141,11 +4415,15 @@ int main(int argc, char *argv[]) {
       }
 
       err = mdbx_cursor_put(mc, &key, &data, putflags);
-      if (err == MDBX_KEYEXIST && putflags)
+      /* A skipped record must not end the loop, which runs while `err` is MDBX_SUCCESS. */
+      if (err == MDBX_KEYEXIST && putflags) {
+        err = MDBX_SUCCESS;
         continue;
+      }
       if (err == MDBX_BAD_VALSIZE && rescue) {
         if (!quiet)
           fprintf(stderr, "%s: skip line %" PRIiSIZE ": due %s\n", prog, lineno, mdbx_strerror(err));
+        err = MDBX_SUCCESS;
         continue;
       }
       if (unlikely(err != MDBX_SUCCESS)) {
@@ -4212,6 +4490,9 @@ int main(int argc, char *argv[]) {
   case EOF:
     err = MDBX_SUCCESS;
   case MDBX_SUCCESS:
+    break;
+  case MDBX_ENODATA:
+    /* readhdr() already reported the truncated dump */
     break;
   case MDBX_EINTR:
     if (!quiet)

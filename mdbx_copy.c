@@ -17,7 +17,7 @@
 /// \copyright SPDX-License-Identifier: Apache-2.0
 /// \author Леонид Юрьев aka Leonid Yuriev <leo@yuriev.ru> \date 2015-2026
 
-#define MDBX_BUILD_SOURCERY 291b1faa50109180f7cbd2f6d144dcf7b5b545e6ae3ada35e00c010d7d0d1efa_v0_13_12_220_g33151ae6
+#define MDBX_BUILD_SOURCERY 27e8182a692a1087151abc612f1658fab080510231e10c55fefe433482e028cd_v0_13_12_318_gbe378709
 
 #define LIBMDBX_INTERNALS
 #define MDBX_DEPRECATED
@@ -1060,24 +1060,6 @@ typedef struct iov_ctx iov_ctx_t;
 #include <sys/cachectl.h>
 #endif
 
-MDBX_MAYBE_UNUSED static inline void osal_compiler_barrier(void) {
-#if defined(__clang__) || defined(__GNUC__)
-  __asm__ __volatile__("" ::: "memory");
-#elif defined(_MSC_VER)
-  _ReadWriteBarrier();
-#elif defined(__INTEL_COMPILER) /* LY: Intel Compiler may mimic GCC and MSC */
-  __memory_barrier();
-#elif defined(__SUNPRO_C) || defined(__sun) || defined(sun)
-  __compiler_barrier();
-#elif (defined(_HPUX_SOURCE) || defined(__hpux) || defined(__HP_aCC)) && (defined(HP_IA64) || defined(__ia64))
-  _Asm_sched_fence(/* LY: no-arg meaning 'all expect ALU', e.g. 0x3D3D */);
-#elif defined(_AIX) || defined(__ppc__) || defined(__powerpc__) || defined(__ppc64__) || defined(__powerpc64__)
-  __fence();
-#else
-#error "Could not guess the kind of compiler, please report to us."
-#endif
-}
-
 MDBX_MAYBE_UNUSED static inline void osal_memory_barrier(void) {
 #ifdef MDBX_HAVE_C11ATOMICS
   atomic_thread_fence(memory_order_seq_cst);
@@ -1105,6 +1087,75 @@ MDBX_MAYBE_UNUSED static inline void osal_memory_barrier(void) {
   __lwsync();
 #else
 #error "Could not guess the kind of compiler, please report to us."
+#endif
+}
+
+MDBX_MAYBE_UNUSED static inline void osal_fence_full(void) {
+#ifdef MDBX_HAVE_C11ATOMICS
+  atomic_thread_fence(memory_order_seq_cst);
+#elif defined(__ATOMIC_SEQ_CST)
+#ifdef __clang__
+  __c11_atomic_thread_fence(__ATOMIC_SEQ_CST);
+#else
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+#elif defined(__clang__) || defined(__GNUC__)
+  __sync_synchronize();
+#elif defined(_WIN32) || defined(_WIN64)
+  MemoryBarrier();
+#elif defined(__INTEL_COMPILER) /* LY: Intel Compiler may mimic GCC and MSC */
+#if defined(__ia32__)
+  _mm_mfence();
+#else
+  __mf();
+#endif
+#elif defined(__SUNPRO_C) || defined(__sun) || defined(sun)
+  __machine_rw_barrier();
+#elif (defined(_HPUX_SOURCE) || defined(__hpux) || defined(__HP_aCC)) && (defined(HP_IA64) || defined(__ia64))
+  _Asm_mf();
+#elif defined(_AIX) || defined(__ppc__) || defined(__powerpc__) || defined(__ppc64__) || defined(__powerpc64__)
+  __lwsync();
+#else
+#error "Could not guess the kind of compiler, please report to us."
+#endif
+}
+
+/* A consumer (acquire-side) fence: no later load/store may be reordered
+ * before the prior reads. Must be applied after the access being ordered. */
+MDBX_MAYBE_UNUSED static inline void osal_fence_consumer(void) {
+#ifdef MDBX_HAVE_C11ATOMICS
+  atomic_thread_fence(memory_order_acquire);
+#elif defined(__ATOMIC_ACQUIRE) && (defined(__clang__) || defined(__GNUC__))
+#ifdef __clang__
+  __c11_atomic_thread_fence(__ATOMIC_ACQUIRE);
+#else
+  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
+#elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+  /* TSO: acquire ordering only requires the compiler barrier */
+  _ReadWriteBarrier();
+#else
+  osal_fence_full();
+#endif
+}
+
+/* A producer (release-side) fence: no earlier load/store may be reordered
+ * after the subsequent writes. Must be applied before the access being
+ * ordered. */
+MDBX_MAYBE_UNUSED static inline void osal_fence_producer(void) {
+#ifdef MDBX_HAVE_C11ATOMICS
+  atomic_thread_fence(memory_order_release);
+#elif defined(__ATOMIC_RELEASE) && (defined(__clang__) || defined(__GNUC__))
+#ifdef __clang__
+  __c11_atomic_thread_fence(__ATOMIC_RELEASE);
+#else
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+#elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+  /* TSO: release ordering only requires the compiler barrier */
+  _ReadWriteBarrier();
+#else
+  osal_fence_full();
 #endif
 }
 
@@ -1221,6 +1272,11 @@ typedef wchar_t pathchar_t;
 #else
 typedef char pathchar_t;
 #define MDBX_PRIsPATH "s"
+
+/* No direct I/O: osal_openfile() then skips setting it, with no conditional at the call site. */
+#ifndef O_DIRECT
+#define O_DIRECT 0
+#endif /* O_DIRECT */
 #endif
 
 MDBX_MAYBE_UNUSED static inline bool osal_yield(void) {
@@ -1476,6 +1532,10 @@ MDBX_INTERNAL int osal_fastmutex_destroy(osal_fastmutex_t *fastmutex);
 MDBX_INTERNAL int osal_pwritev(mdbx_filehandle_t fd, struct iovec *iov, size_t sgvcnt, uint64_t offset);
 MDBX_INTERNAL int osal_pread(mdbx_filehandle_t fd, void *buf, size_t count, uint64_t offset);
 MDBX_INTERNAL int osal_pwrite(mdbx_filehandle_t fd, const void *buf, size_t count, uint64_t offset);
+/* Auxiliary (stub) writes routed through the handle that owns the per-txn body
+ * lock; see the comment at the definitions in osal.c. */
+MDBX_INTERNAL int osal_dxb_write_stub(const MDBX_env *env, const void *buf, size_t bytes, uint64_t offset);
+MDBX_INTERNAL int osal_dxb_write_stubv(const MDBX_env *env, struct iovec *iov, size_t sgvcnt, uint64_t offset);
 MDBX_INTERNAL int osal_write(mdbx_filehandle_t fd, const void *buf, size_t count);
 
 MDBX_INTERNAL int osal_thread_create(osal_thread_t *thread, THREAD_RESULT(THREAD_CALL *start_routine)(void *),
@@ -1519,6 +1579,13 @@ MDBX_MAYBE_UNUSED static inline bool osal_isdirsep(pathchar_t c) {
 MDBX_INTERNAL bool osal_pathequal(const pathchar_t *l, const pathchar_t *r, size_t len);
 MDBX_INTERNAL pathchar_t *osal_fileext(const pathchar_t *pathname, size_t len);
 MDBX_INTERNAL int osal_fileexists(const pathchar_t *pathname);
+MDBX_MAYBE_UNUSED MDBX_NOTHROW_CONST_FUNCTION static inline bool osal_is_pathname_absent_error(int err) {
+#if defined(_WIN32) || defined(_WIN64)
+  return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+#else
+  return err == ENOENT || err == ENOTDIR;
+#endif
+}
 MDBX_INTERNAL int osal_openfile(const enum osal_openfile_purpose purpose, const MDBX_env *env,
                                 const pathchar_t *pathname, mdbx_filehandle_t *fd, mdbx_mode_t unix_mode_bits);
 MDBX_INTERNAL int osal_closefile(mdbx_filehandle_t fd);
@@ -1529,6 +1596,17 @@ MDBX_INTERNAL int osal_removefile(const pathchar_t *pathname);
 MDBX_INTERNAL int osal_removedirectory(const pathchar_t *pathname);
 MDBX_INTERNAL int osal_is_pipe(mdbx_filehandle_t fd);
 MDBX_INTERNAL int osal_lockfile(mdbx_filehandle_t fd, bool wait);
+
+/* A removal refused only because another process still has the file open (Windows); never on POSIX. */
+MDBX_MAYBE_UNUSED MDBX_NOTHROW_CONST_FUNCTION static inline bool osal_is_sharing_violation_error(int err) {
+#if defined(_WIN32) || defined(_WIN64)
+  return err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION;
+#else
+  /* LY: Legacy/Bogus NFS lock-managers could return EACCES in such cases.
+   * However, we need to move forward, not tinker with old, problematic systems. */
+  return err == EAGAIN || err == EBUSY || (EWOULDBLOCK != EAGAIN && err == EWOULDBLOCK) || err == EDEADLK;
+#endif
+}
 
 #define MMAP_OPTION_SETLENGTH 1
 #define MMAP_OPTION_SEMAPHORE 2
@@ -1929,26 +2007,57 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #define MDBX_LOCKING MDBX_LOCKING_WIN32FILES
 #else
 #ifndef MDBX_LOCKING
-#if defined(_POSIX_THREAD_PROCESS_SHARED) && _POSIX_THREAD_PROCESS_SHARED >= 200112L && !defined(__FreeBSD__)
-
+#if defined(_POSIX_THREAD_PROCESS_SHARED) && _POSIX_THREAD_PROCESS_SHARED >= 200112L
+#if !defined(__FreeBSD__)
 /* Some platforms define the EOWNERDEAD error code even though they
- * don't support Robust Mutexes. If doubt compile with -MDBX_LOCKING=2001. */
+ * don't support Robust Mutexes. Without robust mutexes there is no
+ * recovery from a dead lock owner: a crashed writer strands the
+ * write-lock for all other processes, and a non-robust PI mutex even
+ * makes glibc abort or hang for its new waiters. Therefore the System
+ * V semaphores are preferred as the fallback: SEM_UNDO releases them
+ * on a process death and the owner's pid stays detectable in the lock
+ * word. The POSIX-2001 mutexes remain available opt-in, for the setups
+ * where the System V IPC is unusable, but they provide no dead-writer
+ * recovery ([#565](https://github.com/Mithril-mine/libmdbx-devel/issues/565)). */
 #if defined(EOWNERDEAD) && _POSIX_THREAD_PROCESS_SHARED >= 200809L &&                                                  \
     ((defined(_POSIX_THREAD_ROBUST_PRIO_INHERIT) && _POSIX_THREAD_ROBUST_PRIO_INHERIT > 0) ||                          \
      (defined(_POSIX_THREAD_ROBUST_PRIO_PROTECT) && _POSIX_THREAD_ROBUST_PRIO_PROTECT > 0) ||                          \
-     defined(PTHREAD_MUTEX_ROBUST) || defined(PTHREAD_MUTEX_ROBUST_NP)) &&                                             \
-    (!defined(__GLIBC__) || __GLIBC_PREREQ(2, 10) /* troubles with Robust mutexes before 2.10 */) &&                   \
+     defined(PTHREAD_MUTEX_ROBUST) || defined(PTHREAD_MUTEX_ROBUST_NP)) &&                                            \
+    (!defined(__GLIBC__) || __GLIBC_PREREQ(2, 10) /* troubles with Robust mutexes before 2.10 */) &&                  \
     !defined(__OHOS__) /* Harmony OS doesn't support robust mutexes at the end of 2025 */
 #define MDBX_LOCKING MDBX_LOCKING_POSIX2008
-#else
+#elif defined(__ANDROID_API__) || defined(ANDROID) || defined(__BIONIC__) || defined(__APPLE__)
+/* Bionic: the System V semaphore declarations are hidden before the API
+ * level 24 (the NDK's CMake toolchain defaults to an API below it), and
+ * the System V IPC is not available to applications on Android at all.
+ * Darwin: has no robust mutexes at all, so this branch is reached on
+ * every macOS build, and the System V fallback breaks the locking flavors
+ * without giving the dead-owner recovery there.
+ * For both platforms the POSIX-2001 mutexes remain the fallback, as they
+ * were before the SYSV-fallback change, with their dead-owner limitation
+ * ([#565](https://github.com/Mithril-mine/libmdbx-devel/issues/565)) accepted as the platform-specific trade-off. */
 #define MDBX_LOCKING MDBX_LOCKING_POSIX2001
+#else
+#define MDBX_LOCKING MDBX_LOCKING_SYSV
 #endif
-#elif defined(__sun) || defined(__SVR4) || defined(__svr4__) ||                                                        \
-    (defined(_POSIX_SEMAPHORES) && _POSIX_SEMAPHORES >= 200112L &&                                                     \
-     !defined(__OpenBSD__)) /* OpenBSD's sem_init() always fails with EPERM on pshared */
-/* Prefer POSIX shared anonymous semaphores (POSIX1988) over the legacy System V IPC
- * (SysV) whenever the platform provides process-shared semaphores, e.g. FreeBSD and
- * NetBSD where the pthread process-shared primitives are not usable but POSIX are. */
+#else /* FreeBSD: the __GLIBC_PREREQ() macro is unavailable there, so the robust check is separate. */
+/* The process-shared robust mutexes are supported since 11.0 (2016): the kernel
+ * maintains the per-thread umtx robust lists and performs the dead-owner recovery
+ * in the shared memory by itself. Without the robust attribute the mutexes hang
+ * forever on a dead owner, so SysV is the only safe fallback. */
+#if defined(EOWNERDEAD) && _POSIX_THREAD_PROCESS_SHARED >= 200809L &&                                                  \
+    (defined(_POSIX_THREAD_ROBUST_PRIO_INHERIT) || defined(_POSIX_THREAD_ROBUST_PRIO_PROTECT) ||                       \
+     defined(PTHREAD_MUTEX_ROBUST) || defined(PTHREAD_MUTEX_ROBUST_NP))
+#define MDBX_LOCKING MDBX_LOCKING_POSIX2008
+#else
+#define MDBX_LOCKING MDBX_LOCKING_SYSV
+#endif
+#endif
+#elif defined(__sun) || defined(__SVR4) || defined(__svr4__) || defined(__HAIKU__)
+/* POSIX shared anonymous semaphores (POSIX1988) cannot detect a dead lock owner,
+ * while System V IPC (SysV) can: SEM_UNDO releases the semaphore and the owner's
+ * pid stays in the lock word. Solaris/SVR4 and Haiku keep POSIX1988 as before,
+ * so their lock-file format does not change. */
 #define MDBX_LOCKING MDBX_LOCKING_POSIX1988
 #else
 #define MDBX_LOCKING MDBX_LOCKING_SYSV
@@ -3425,6 +3534,8 @@ static void logger(MDBX_log_level_t level, const char *function, int line, const
       "   ",        // 3 notice
       "   //",      // 4 verbose
   };
+  if (!fmt)
+    return;
   if (level < MDBX_LOG_DEBUG) {
     if (function && line)
       fprintf(stderr, "%s", prefixes[level]);
@@ -3441,26 +3552,22 @@ int main(int argc, char *argv[]) {
   bool quiet = false;
   bool warmup = false;
   MDBX_warmup_flags_t warmup_flags = MDBX_warmup_default;
+  int opt;
 
-  for (; argc > 1 && argv[1][0] == '-'; argc--, argv++) {
-    if (argv[1][1] == 'n' && argv[1][2] == '\0')
-      flags |= MDBX_NOSUBDIR;
-    else if (argv[1][1] == 'c' && argv[1][2] == '\0')
-      cpflags |= MDBX_CP_COMPACT;
-    else if (argv[1][1] == 'd' && argv[1][2] == '\0')
-      cpflags |= MDBX_CP_FORCE_DYNAMIC_SIZE;
-    else if (argv[1][1] == 'p' && argv[1][2] == '\0')
-      cpflags |= MDBX_CP_THROTTLE_MVCC;
-    else if (argv[1][1] == 'q' && argv[1][2] == '\0')
-      quiet = true;
-    else if (argv[1][1] == 'u' && argv[1][2] == '\0')
-      warmup = true;
-    else if (argv[1][1] == 'U' && argv[1][2] == '\0') {
-      warmup = true;
-      warmup_flags = MDBX_warmup_force | MDBX_warmup_touchlimit | MDBX_warmup_lock;
-    } else if ((argv[1][1] == 'h' && argv[1][2] == '\0') || strcmp(argv[1], "--help") == 0)
-      usage(progname);
-    else if (argv[1][1] == 'V' && argv[1][2] == '\0') {
+  /* getopt() knows nothing about the long "--help": scan for it up front,
+   * stopping at the first positional like getopt() does. */
+  for (int i = 1; i < argc; ++i) {
+    if (strcmp(argv[i], "--") == 0)
+      break;
+    if (strcmp(argv[i], "--help") == 0)
+      usage(progname); /* noreturn */
+    if (argv[i][0] != '-' || argv[i][1] == '\0')
+      break;
+  }
+
+  while ((opt = getopt(argc, argv, "VqcdpnuUnh")) != -1)
+    switch (opt) {
+    case 'V':
       printf("mdbx_copy version %d.%d.%d.%d\n"
              " - source: %s %s, commit %s, tree %s\n"
              " - anchor: %s\n"
@@ -3471,11 +3578,38 @@ int main(int argc, char *argv[]) {
              mdbx_version.git.datetime, mdbx_version.git.commit, mdbx_version.git.tree, mdbx_sourcery_anchor,
              mdbx_build.datetime, mdbx_build.target, mdbx_build.compiler, mdbx_build.flags, mdbx_build.options);
       return EXIT_SUCCESS;
-    } else
-      argc = 0;
-  }
+    case 'q':
+      quiet = true;
+      break;
+    case 'c':
+      cpflags |= MDBX_CP_COMPACT;
+      break;
+    case 'd':
+      cpflags |= MDBX_CP_FORCE_DYNAMIC_SIZE;
+      break;
+    case 'p':
+      cpflags |= MDBX_CP_THROTTLE_MVCC;
+      break;
+    case 'n':
+      flags |= MDBX_NOSUBDIR;
+      break;
+    case 'u':
+      warmup = true;
+      break;
+    case 'U':
+      warmup = true;
+      warmup_flags = MDBX_warmup_force | MDBX_warmup_touchlimit | MDBX_warmup_lock;
+      break;
+    case 'h':
+      usage(progname);
+      break; /* noreturn */
+    default:
+      usage(progname);
+    }
 
-  if (argc < 2 || argc > 3)
+  argc -= optind;
+  argv += optind;
+  if (argc < 1 || argc > 2)
     usage(progname);
 
 #if defined(_WIN32) || defined(_WIN64)
@@ -3492,9 +3626,9 @@ int main(int argc, char *argv[]) {
 #endif /* !WINDOWS */
 
   if (!quiet) {
-    fprintf((argc == 2) ? stderr : stdout, "mdbx_copy %s (%s, T-%s)\nRunning for copy %s to %s...\n",
-            mdbx_version.git.describe, mdbx_version.git.datetime, mdbx_version.git.tree, argv[1],
-            (argc == 2) ? "stdout" : argv[2]);
+    fprintf((argc == 1) ? stderr : stdout, "mdbx_copy %s (%s, T-%s)\nRunning for copy %s to %s...\n",
+            mdbx_version.git.describe, mdbx_version.git.datetime, mdbx_version.git.tree, argv[0],
+            (argc == 1) ? "stdout" : argv[1]);
     fflush(nullptr);
     mdbx_setup_debug(MDBX_LOG_NOTICE, MDBX_DBG_DONTCHANGE, logger);
   }
@@ -3502,16 +3636,23 @@ int main(int argc, char *argv[]) {
   act = "opening environment";
   rc = mdbx_env_create(&env);
   if (rc == MDBX_SUCCESS)
-    rc = mdbx_env_open(env, argv[1], flags, 0);
+    rc = mdbx_env_open(env, argv[0], flags, 0);
 
   if (rc == MDBX_SUCCESS && warmup) {
     act = "warming up";
     rc = mdbx_env_warmup(env, nullptr, warmup_flags, 3600 * 65536);
   }
 
+  if (user_break) {
+    /* the break handlers are installed, so SIGINT/SIGTERM must not be
+     * swallowed silently between the stages */
+    act = "interrupted";
+    rc = MDBX_EINTR;
+  }
+
   if (!MDBX_IS_ERROR(rc)) {
     act = "copying";
-    if (argc == 2) {
+    if (argc == 1) {
       mdbx_filehandle_t fd;
 #if defined(_WIN32) || defined(_WIN64)
       fd = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -3520,10 +3661,12 @@ int main(int argc, char *argv[]) {
 #endif
       rc = mdbx_env_copy2fd(env, fd, cpflags);
     } else
-      rc = mdbx_env_copy(env, argv[2], cpflags);
+      rc = mdbx_env_copy(env, argv[1], cpflags);
   }
   if (rc)
     fprintf(stderr, "%s: %s failed, error %d (%s)\n", progname, act, rc, mdbx_strerror(rc));
+  else if (user_break)
+    fprintf(stderr, "%s: interrupted by signal after copying\n", progname);
   mdbx_env_close(env);
 
   return rc ? EXIT_FAILURE : EXIT_SUCCESS;
