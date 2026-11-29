@@ -1,4 +1,4 @@
-/** This file is part of the libmdbx amalgamated source code (v0.15.0-722-g1b4977460 at 2026-11-26T20:29:48Z).
+/** This file is part of the libmdbx amalgamated source code (v0.15.0-749-g935385aa at 2026-11-29T10:00:36Z).
 
 \file mdbx.h
 \brief The libmdbx C API header file.
@@ -7656,7 +7656,6 @@ MDBX_NOTHROW_PURE_FUNCTION LIBMDBX_API MDBX_hsr_func mdbx_env_get_hsr(const MDBX
 /** \defgroup chk Checking and Recovery
  * Basically this is internal API for `mdbx_chk` tool, etc.
  * You should avoid to use it, except some extremal special cases.
- * \ingroup c_extra
  * @{ */
 
 /** \brief Acquires write-transaction lock.
