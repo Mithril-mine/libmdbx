@@ -116,7 +116,7 @@ are only a few cases of changing data.
 |Key exist → Delete by key                    |\ref mdbx_del() with the parameter `data = NULL`|Deletion|
 |Key exist → Delete by key with data matching check|\ref mdbx_del() with the parameter `data` filled with the value which should be match for deletion|Deletion or \ref MDBX_NOTFOUND if the value does not match|
 |Delete at the current cursor position        |\ref mdbx_cursor_del() with \ref MDBX_CURRENT flag|Deletion|
-|Extract (read & delete) value by the key     |\ref mdbx_replace() with zero flag and parameter `new_data = NULL`|Returning a deleted value|
+|Extract (read & delete) value by the key     |\ref mdbx_replace() with \ref MDBX_CURRENT and parameter `new_data = NULL`|Returning a deleted value|
 
 ## Tables with NON-UNIQUE keys
 
@@ -136,7 +136,7 @@ as a duplicates or as like a multiple values corresponds to keys.
 |  _UPDATING_|||
 |Key is absent → Error since no such key      |\ref MDBX_CURRENT    |Error \ref MDBX_NOTFOUND|
 |Key exist, Single value → Update             |\ref MDBX_CURRENT    |Update single value    |
-|Key exist, Multiple values → Replace all values with a new one|\ref MDBX_CURRENT + \ref MDBX_ALLDUPS|Overwrite by single new value|
+|Key exist, Multiple values → Replace all values with a new one|\ref mdbx_put() with \ref MDBX_CURRENT + \ref MDBX_ALLDUPS|Overwrite by single new value|
 |Key exist, Multiple values → Error since it is unclear which of the values should be updated|\ref mdbx_put() with \ref MDBX_CURRENT|Error \ref MDBX_EMULTIVAL|
 |Key exist, Multiple values → Update particular entry of multi-value|\ref mdbx_replace() with \ref MDBX_CURRENT + \ref MDBX_NOOVERWRITE and the parameter `old_value` filled with the value that wanna to update|Update one multi-value entry|
 |Key exist, Multiple values → Update the current entry of multi-value|\ref mdbx_cursor_put() with \ref MDBX_CURRENT|Update one multi-value entry|
@@ -502,6 +502,36 @@ typedef mode_t mdbx_mode_t;
 #else
 #define MDBX_NORETURN
 #endif /* MDBX_NORETURN */
+
+#ifndef MDBX_LIKELY
+#if defined(DOXYGEN) || (defined(__GNUC__) || __has_builtin(__builtin_expect)) && !defined(__COVERITY__)
+#define MDBX_LIKELY(cond) __builtin_expect(!!(cond), 1)
+#else
+#define MDBX_LIKELY(x) (x)
+#endif
+#endif /* MDBX_LIKELY */
+
+#ifndef MDBX_UNLIKELY
+#if defined(DOXYGEN) || (defined(__GNUC__) || __has_builtin(__builtin_expect)) && !defined(__COVERITY__)
+#define MDBX_UNLIKELY(cond) __builtin_expect(!!(cond), 0)
+#else
+#define MDBX_UNLIKELY(x) (x)
+#endif
+#endif /* MDBX_UNLIKELY */
+
+#ifndef MDBX_INLINE_API_ASSERT
+#if defined(DOXYGEN) || (defined(MDBX_CHECKING) && MDBX_CHECKING > 0) || (defined(MDBX_DEBUG) && MDBX_DEBUG > 0)
+#define MDBX_INLINE_API_ASSERT(expr)                                                                                   \
+  do {                                                                                                                 \
+    if (MDBX_UNLIKELY(!(expr)))                                                                                        \
+      mdbx_assert_fail(nullptr, #expr, __func__, __LINE__);                                                            \
+  } while (0)
+#else
+#define MDBX_INLINE_API_ASSERT(expr)                                                                                   \
+  do {                                                                                                                 \
+  } while (0)
+#endif /* MDBX_INLINE_API_ASSERT */
+#endif /* MDBX_INLINE_API_ASSERT */
 
 #ifndef MDBX_PRINTF_ARGS
 #if defined(__GNUC__) || __has_attribute(__format__) || defined(DOXYGEN)
@@ -1064,9 +1094,11 @@ typedef enum MDBX_env_flags {
    *
    * - with `MDBX_RDONLY` = open environment in read-only mode.
    *   MDBX supports pure read-only mode (i.e. without opening LCK-file) only
-   *   when environment directory and/or both files are not writable (and the
-   *   LCK-file may be missing). In such case allowing file(s) to be placed
-   *   on a network read-only share.
+   *   when the filesystem with the database files is mounted read-only
+   *   (and the LCK-file may be missing). A non-writable directory or files
+   *   on a writable filesystem don't give the pure read-only mode: opening
+   *   such an environment requires the LCK-file to be writable.
+   *   In such case allowing file(s) to be placed on a network read-only share.
    *
    * - without `MDBX_RDONLY` = open environment in read-write mode.
    *
@@ -1666,7 +1698,8 @@ typedef enum MDBX_put_flags {
 
   /** Has effect only for \ref MDBX_DUPSORT tables.
    * For deletion: remove all multi-values (aka duplicates) for given key.
-   * For upsertion: replace all multi-values for given key with a new one. */
+   * For upsertion: replace all multi-values for given key with a new one.
+   * Not applicable to \ref mdbx_replace() which rejects it. */
   MDBX_ALLDUPS = UINT32_C(0x80),
 
   /** For upsertion: Just reserve space for data, don't copy it.
@@ -1705,15 +1738,20 @@ typedef enum MDBX_copy_flags {
   MDBX_CP_DONT_FLUSH = 4u,
 
   /** Use read transaction parking during copying MVCC-snapshot
-   * \see mdbx_txn_park() */
+   * \see mdbx_txn_park(). In without-lck mode (e.g. for a database opened
+   * from read-only files) the parking is impossible and the throttling
+   * silently skipped. */
   MDBX_CP_THROTTLE_MVCC = 8u,
 
   /** Abort/dispose passed transaction after copy
    * \see mdbx_txn_copy2fd() \see mdbx_txn_copy2pathname() */
   MDBX_CP_DISPOSE_TXN = 16u,
 
-  /** Enable renew/restart read transaction in case it use outdated
-   * MVCC snapshot, otherwise the \ref MDBX_MVCC_RETARDED will be returned
+  /** Restart the read transaction of a copy with \ref MDBX_CP_THROTTLE_MVCC
+   * if it was ousted while parked before any data is copied; the copy then
+   * reflects the recent MVCC snapshot, and a caller's transaction is moved
+   * to it as by \ref mdbx_txn_renew(). Without this flag, or when the
+   * transaction is ousted later, \ref MDBX_OUSTED is returned.
    * \see mdbx_txn_copy2fd() \see mdbx_txn_copy2pathname() */
   MDBX_CP_RENEW_TXN = 32u
 
@@ -1723,7 +1761,18 @@ DEFINE_ENUM_FLAG_OPERATORS(MDBX_copy_flags)
 /** \brief Cursor operations
  * \ingroup c_cursors
  * This is the set of all operations for retrieving data using a cursor.
- * \see mdbx_cursor_get() */
+ *
+ * Every operation is accepted by \ref mdbx_cursor_get(); subsets are
+ * accepted as the `start_op`/`turn_op` arguments of \ref mdbx_cursor_scan()
+ * and the `from_op` argument of \ref mdbx_cursor_scan_from() (see the
+ * corresponding parameter docs for the acceptable values), while
+ * \ref mdbx_cursor_get_batch() supports only \ref MDBX_FIRST and
+ * \ref MDBX_NEXT.
+ *
+ * \see mdbx_cursor_get()
+ * \see mdbx_cursor_scan()
+ * \see mdbx_cursor_scan_from()
+ * \see mdbx_cursor_get_batch() */
 typedef enum MDBX_cursor_op {
   /** Position at first key/data item */
   MDBX_FIRST,
@@ -1731,19 +1780,28 @@ typedef enum MDBX_cursor_op {
   /** \ref MDBX_DUPSORT -only: Position at first data item of current key. */
   MDBX_FIRST_DUP,
 
-  /** \ref MDBX_DUPSORT -only: Position at key/data pair. */
+  /** \ref MDBX_DUPSORT -only: Position at key/data pair. Both the `key`
+   * and `data` arguments must carry the sought values, and \ref MDBX_NOTFOUND
+   * is returned when no such pair exists. */
   MDBX_GET_BOTH,
 
   /** \ref MDBX_DUPSORT -only: Position at given key and at first data greater
-   * than or equal to specified data. */
+   * than or equal to specified data. The `data` argument is updated with the
+   * value found; \ref MDBX_NOTFOUND is returned when the key is absent or
+   * has no such duplicates. */
   MDBX_GET_BOTH_RANGE,
 
-  /** Return key/data at current cursor position */
+  /** Return key/data at current cursor position, without any movement.
+   * Returns \ref MDBX_ENODATA when the cursor has no position at all
+   * (fresh or reset), and \ref MDBX_NOTFOUND when it points past the last
+   * item. Usable as the start operation of \ref mdbx_cursor_scan()
+   * to scan from the current position. */
   MDBX_GET_CURRENT,
 
-  /** \ref MDBX_DUPFIXED -only: Return up to a page of duplicate data items
-   * from current cursor position. Move cursor to prepare
-   * for \ref MDBX_NEXT_MULTIPLE. \see MDBX_SEEK_AND_GET_MULTIPLE */
+  /** \ref MDBX_DUPFIXED -only: Return a batch of up to a page of duplicate
+   * data items of the current key, from the page containing the current
+   * cursor position. Move cursor to prepare for \ref MDBX_NEXT_MULTIPLE.
+   * \see MDBX_SEEK_AND_GET_MULTIPLE */
   MDBX_GET_MULTIPLE,
 
   /** Position at last key/data item */
@@ -1775,13 +1833,18 @@ typedef enum MDBX_cursor_op {
   /** Position at last data item of previous key */
   MDBX_PREV_NODUP,
 
-  /** Position at specified key */
+  /** Position at specified key. On success the `key`/`data` arguments
+   * receive the found pair; \ref MDBX_NOTFOUND is returned when the key
+   * is absent. */
   MDBX_SET,
 
-  /** Position at specified key, return both key and data */
+  /** Position at specified key, return both key and data.
+   * \ref MDBX_NOTFOUND is returned when the key is absent. */
   MDBX_SET_KEY,
 
-  /** Position at first key greater than or equal to specified key. */
+  /** Position at first key greater than or equal to specified key.
+   * The `key` argument is updated with the key found; \ref MDBX_NOTFOUND
+   * is returned when there is no such key. */
   MDBX_SET_RANGE,
 
   /** \ref MDBX_DUPFIXED -only: Position at previous page and return up to
@@ -1817,7 +1880,11 @@ typedef enum MDBX_cursor_op {
    * \ref MDBX_NOTFOUND otherwise. */
   MDBX_SET_UPPERBOUND,
 
-  /** Doubtless cursor positioning at a specified key. */
+  /** Doubtless cursor positioning at a specified key: the cursor lands at
+   * the nearest key satisfying the requested bound (the `key`/`data`
+   * arguments receive the found pair), and these operations never fail
+   * on a missing key. \ref MDBX_NOTFOUND is returned only when no key
+   * satisfies the bound at all. */
   MDBX_TO_KEY_LESSER_THAN,
   MDBX_TO_KEY_LESSER_OR_EQUAL /** \copydoc MDBX_TO_KEY_LESSER_THAN */,
   MDBX_TO_KEY_EQUAL /** \copydoc MDBX_TO_KEY_LESSER_THAN */,
@@ -1825,7 +1892,11 @@ typedef enum MDBX_cursor_op {
   MDBX_TO_KEY_GREATER_THAN /** \copydoc MDBX_TO_KEY_LESSER_THAN */,
 
   /** Doubtless cursor positioning at a specified key-value pair
-   * for dupsort/multi-value hives. */
+   * for dupsort/multi-value hives: the exact key match is required and
+   * the `data` argument positions among the key's duplicates, then the
+   * requested bound is applied within them. As with the
+   * \ref MDBX_TO_KEY_LESSER_THAN family, \ref MDBX_NOTFOUND is returned
+   * only when no pair satisfies the bound. */
   MDBX_TO_EXACT_KEY_VALUE_LESSER_THAN,
   MDBX_TO_EXACT_KEY_VALUE_LESSER_OR_EQUAL /** \copydoc MDBX_TO_EXACT_KEY_VALUE_LESSER_THAN */,
   MDBX_TO_EXACT_KEY_VALUE_EQUAL /** \copydoc MDBX_TO_EXACT_KEY_VALUE_LESSER_THAN */,
@@ -1833,15 +1904,18 @@ typedef enum MDBX_cursor_op {
   MDBX_TO_EXACT_KEY_VALUE_GREATER_THAN /** \copydoc MDBX_TO_EXACT_KEY_VALUE_LESSER_THAN */,
 
   /** Doubtless cursor positioning at a specified key-value pair
-   * for dupsort/multi-value hives. */
+   * for dupsort/multi-value hives: unlike the
+   * \ref MDBX_TO_EXACT_KEY_VALUE_LESSER_THAN family the exact key match
+   * is not required - the bound is applied over pairs with the `data`
+   * value participating in the comparison. */
   MDBX_TO_PAIR_LESSER_THAN,
   MDBX_TO_PAIR_LESSER_OR_EQUAL /** \copydoc MDBX_TO_PAIR_LESSER_THAN */,
   MDBX_TO_PAIR_EQUAL /** \copydoc MDBX_TO_PAIR_LESSER_THAN */,
   MDBX_TO_PAIR_GREATER_OR_EQUAL /** \copydoc MDBX_TO_PAIR_LESSER_THAN */,
   MDBX_TO_PAIR_GREATER_THAN /** \copydoc MDBX_TO_PAIR_LESSER_THAN */,
 
-  /** \ref MDBX_DUPFIXED -only: Seek to given key and return up to a page of
-   * duplicate data items from current cursor position. Move cursor to prepare
+  /** \ref MDBX_DUPFIXED -only: Seek to given key and return a batch of up to
+   * a page of the duplicate data items of this key. Move cursor to prepare
    * for \ref MDBX_NEXT_MULTIPLE. \see MDBX_GET_MULTIPLE */
   MDBX_SEEK_AND_GET_MULTIPLE
 } MDBX_cursor_op;
@@ -2527,6 +2601,18 @@ LIBMDBX_API int mdbx_env_get_option(const MDBX_env *env, const MDBX_option_t opt
  *
  * \retval MDBX_TOO_LARGE      Database is too large for this process,
  *                             i.e. 32-bit process tries to open >4Gb database.
+ *       You can try to combine the \ref MDBX_ACCEDE flag to opened a database/environment which is already
+ *       used by another process(es) with unknown mode/flags.
+ *
+ * \note Known limitation: do not rename/replace or restore the LCK-file of a live environment, since such
+ *       manipulation may split the coordination domain and, in a two-opener restart race, lead to two independent
+ *       environments over the same data file with concurrent write transactions (known limitation, see
+ *       [issue #485](https://github.com/Mithril-mine/libmdbx-devel/issues/485)).
+ *
+ * \note Known limitation on Windows: with \ref MDBX_RDONLY the mapping extent is fixed by the data file size
+ *       at the opening moment. If the database is grown beyond this extent, starting a read transaction may
+ *       fail with \ref MDBX_EPERM until the environment is re-opened (known limitation, see
+ *       [issue #485](https://github.com/Mithril-mine/libmdbx-devel/issues/485)).
  */
 LIBMDBX_API int mdbx_env_open(MDBX_env *env, const char *pathname, MDBX_env_flags_t flags, mdbx_mode_t mode);
 
@@ -2640,6 +2726,8 @@ LIBMDBX_API int mdbx_env_deleteW(const wchar_t *pathname, MDBX_env_delete_mode_t
  *      allows copy the database without interfering with write
  *      transactions and a threat of database overflow, but at the cost
  *      that copying will be aborted to prevent such conditions.
+ *      \ref mdbx_env_copy() always applies \ref MDBX_CP_RENEW_TXN, so its
+ *      transaction ousted before any data is copied is restarted instead.
  *      \see mdbx_txn_park()
  *
  * \returns A non-zero error value on failure and 0 on success. */
@@ -2695,6 +2783,8 @@ LIBMDBX_API int mdbx_env_copy(MDBX_env *env, const char *dest, MDBX_copy_flags_t
  *      allows copy the database without interfering with write
  *      transactions and a threat of database overflow, but at the cost
  *      that copying will be aborted to prevent such conditions.
+ *      With \ref MDBX_CP_RENEW_TXN a transaction ousted before any data is
+ *      copied is restarted instead, and the recent MVCC snapshot is copied.
  *      \see mdbx_txn_park()
  *
  * \returns A non-zero error value on failure and 0 on success. */
@@ -2912,6 +3002,13 @@ typedef struct MDBX_envinfo MDBX_envinfo;
  * the last committed write transaction, and at next time, other information
  * can be returned.
  *
+ * For a not-yet-opened environment (i.e. \ref mdbx_env_open() has not been
+ * called or has failed) the call succeeds and reports only what is known
+ * before the open: the geometry (`mi_geo`, the limits set via
+ * \ref mdbx_env_set_geometry()), `mi_maxreaders` and `mi_dxb_pagesize`
+ * (zero if not yet determined). Everything else - including `mi_recent_txnid`,
+ * the meta-pages troika fields, `mi_bootid` and the `mi_sys_*` system
+ * information - is zeroed rather than filled with guesses.
  * Legacy \ref mdbx_env_info() correspond to calling \ref mdbx_env_info_ex()
  * with the null `txn` argument.
  *
@@ -3142,6 +3239,12 @@ LIBMDBX_API int mdbx_env_close_ex(MDBX_env *env, bool dont_sync);
  * \ingroup c_opening */
 LIBMDBX_INLINE_API(int, mdbx_env_close, (MDBX_env * env)) { return mdbx_env_close_ex(env, false); }
 
+/* \note `fork()` waits (retrying) while another thread of the process opens, closes, renames or drops a table handle,
+ * resizes or pre-syncs an environment, or runs a libmdbx callback while holding a lock of one of these, so that the
+ * child does not inherit them half-done. Therefore `fork()` must not be called from any libmdbx callback (logger,
+ * panic, handle-slow-readers), and no libmdbx callback may wait for a thread that may call `fork()`: such a `fork()`
+ * keeps retrying forever. */
+
 #if defined(DOXYGEN) || !(defined(_WIN32) || defined(_WIN64))
 /** \brief Восстанавливает экземпляр среды в дочернем процессе после ветвления
  * родительского процесса посредством `fork()` и родственных системных вызовов.
@@ -3318,6 +3421,19 @@ LIBMDBX_API int mdbx_env_warmup(const MDBX_env *env, const MDBX_txn *txn, MDBX_w
  * transaction running by other thread, or \ref MDBX_BUSY will be returned if
  * function called within a write transaction.
  *
+ * \note For an environment with a lock file, a runtime change of the flags
+ * defining the sync/durability mode is checked against the mode recorded
+ * in the lock file, in the same way as at \ref mdbx_env_open(). If such a
+ * change would create the mode mixing refused at \ref mdbx_env_open()
+ * and other processes are working with the database, \ref MDBX_INCOMPATIBLE
+ * is returned. Otherwise the change is applied and the recorded mode is
+ * updated, so that the open-time check of later processes accounts for
+ * runtime durability changes.
+ * Please also note, that the durable i/o paths (e.g. the write-through
+ * handles) are established at \ref mdbx_env_open() depending on the initial
+ * flags, so making an environment more durable at runtime is correct
+ * but may be less optimized than opening it with the durable flags.
+ *
  * \param [in] env      An environment handle returned
  *                      by \ref mdbx_env_create().
  * \param [in] flags    The \ref env_flags to change, bitwise OR'ed together.
@@ -3325,7 +3441,13 @@ LIBMDBX_API int mdbx_env_warmup(const MDBX_env *env, const MDBX_txn *txn, MDBX_w
  *
  * \returns A non-zero error value on failure and 0 on success,
  *          some possible errors are:
- * \retval MDBX_EINVAL  An invalid parameter was specified. */
+ * \retval MDBX_EINVAL     An invalid parameter was specified.
+ * \retval MDBX_EPERM      The specified flags cannot be changed at runtime.
+ * \retval MDBX_EACCESS    The environment is open in read-only mode.
+ * \retval MDBX_INCOMPATIBLE The requested change of the sync/durability mode
+ *                          would create the mode mixing refused at
+ *                          \ref mdbx_env_open(), while other processes
+ *                          are working with the database. */
 LIBMDBX_API int mdbx_env_set_flags(MDBX_env *env, MDBX_env_flags_t flags, bool onoff);
 
 /** \brief Get environment flags.
@@ -4363,7 +4485,18 @@ LIBMDBX_API int mdbx_txn_reset(MDBX_txn *txn);
  *                          распарковку/восстановление транзакции при вызове
  *                          функций API предполагающих чтение данных.
  *
- * \returns Ненулевое значение кода ошибки, либо 0 при успешном выполнении. */
+ * \note Парковка читающей транзакции требует слота читателя, который
+ *       создаётся и отслеживается посредством lock-файла. Если окружение
+ *       работает в режиме without-lck (например, открыто из read-only
+ *       файлов), такой слот не существует и парковка невозможна в принципе.
+ *       В этом случае \ref mdbx_txn_park() возвращает \ref MDBX_EPERM и
+ *       оставляет транзакцию в текущем рабочем состоянии, а
+ *       \ref mdbx_txn_unpark() также возвращает \ref MDBX_EPERM (issue #316).
+ *
+ * \returns Ненулевое значение кода ошибки, либо 0 при успешном выполнении.
+ * \retval MDBX_EPERM  Окружение работает в режиме without-lck, у читающей
+ *                     транзакции нет слота читателя — парковка невозможна
+ *                     (issue #316). */
 LIBMDBX_API int mdbx_txn_park(MDBX_txn *txn, bool autounpark);
 
 /** \brief Распарковывает ранее припаркованную читающую транзакцию.
@@ -4406,7 +4539,17 @@ LIBMDBX_API int mdbx_txn_park(MDBX_txn *txn, bool autounpark);
  *                           MVCC-снимка, так как restart_if_ousted` был задан
  *                           `true`.
  *
- * \retval MDBX_BAD_TXN      Транзакция уже завершена, либо не была запущена. */
+ * \retval MDBX_BAD_TXN      Транзакция уже завершена, либо не была запущена.
+ *
+ * \note Распарковка применима только к фактически припаркованной транзакции.
+ *       В режиме without-lck слот читателя не существует, парковка невозможна
+ *       в принципе, а \ref mdbx_txn_park() отказывает с \ref MDBX_EPERM
+ *       (issue #316). \ref mdbx_txn_unpark() для неприпаркованной транзакции
+ *       является тихой no-op операцией и возвращает \ref MDBX_SUCCESS.
+ *
+ * \retval MDBX_EPERM        Окружение работает в режиме without-lck, у читающей
+ *                           транзакции нет слота читателя — распарковка
+ *                           невозможна (issue #316). */
 LIBMDBX_API int mdbx_txn_unpark(MDBX_txn *txn, bool restart_if_ousted);
 
 /** \brief Renew a read-only transaction.
@@ -4718,17 +4861,53 @@ MDBX_NOTHROW_CONST_FUNCTION LIBMDBX_INLINE_API(uint32_t, mdbx_key_from_int32, (c
  * \brief Key-to-Value functions to
  * \ref avoid_custom_comparators "avoid using custom comparators"
  * \see value2key
+ *
+ * \warning There is a Undefined behavior if one of arguments is invalid.
+ * In particular, each function of this group reads as many bytes from
+ * `key.iov_base` as the resulting type needs (4 or 8), and only
+ * assertion-enabled builds check that `key.iov_len` matches the key size
+ * made by the corresponding \ref value2key function.
  * @{ */
-MDBX_NOTHROW_PURE_FUNCTION LIBMDBX_API int64_t mdbx_jsonInteger_from_key(const MDBX_val);
+/** \brief Get a `int64_t` JSON-number value from a 8-byte key.
+ * \warning There is a Undefined behavior if the key is invalid, i.e. its
+ * length is not the expected 8 bytes, since the conversion reads a fixed
+ * number of bytes regardless of the key's actual `iov_len`.
+ * \param [in] key  The key made by \ref mdbx_key_from_jsonInteger().
+ * \returns The original `int64_t` value. */
+MDBX_NOTHROW_PURE_FUNCTION LIBMDBX_API int64_t mdbx_jsonInteger_from_key(const MDBX_val key);
 
-MDBX_NOTHROW_PURE_FUNCTION LIBMDBX_API double mdbx_double_from_key(const MDBX_val);
+/** \brief Get a `double` value from a 8-byte key.
+ * \warning There is a Undefined behavior if the key is invalid, i.e. its
+ * length is not the expected 8 bytes, since the conversion reads a fixed
+ * number of bytes regardless of the key's actual `iov_len`.
+ * \param [in] key  The key made by \ref mdbx_key_from_double().
+ * \returns The original `double` value. */
+MDBX_NOTHROW_PURE_FUNCTION LIBMDBX_API double mdbx_double_from_key(const MDBX_val key);
 
-MDBX_NOTHROW_PURE_FUNCTION LIBMDBX_API float mdbx_float_from_key(const MDBX_val);
+/** \brief Get a `float` value from a 4-byte key.
+ * \warning There is a Undefined behavior if the key is invalid, i.e. its
+ * length is not the expected 4 bytes, since the conversion reads a fixed
+ * number of bytes regardless of the key's actual `iov_len`.
+ * \param [in] key  The key made by \ref mdbx_key_from_float().
+ * \returns The original `float` value. */
+MDBX_NOTHROW_PURE_FUNCTION LIBMDBX_API float mdbx_float_from_key(const MDBX_val key);
 
-MDBX_NOTHROW_PURE_FUNCTION LIBMDBX_API int32_t mdbx_int32_from_key(const MDBX_val);
+/** \brief Get a `int32_t` value from a 4-byte key.
+ * \warning There is a Undefined behavior if the key is invalid, i.e. its
+ * length is not the expected 4 bytes, since the conversion reads a fixed
+ * number of bytes regardless of the key's actual `iov_len`.
+ * \param [in] key  The key made by \ref mdbx_key_from_int32().
+ * \returns The original `int32_t` value. */
+MDBX_NOTHROW_PURE_FUNCTION LIBMDBX_API int32_t mdbx_int32_from_key(const MDBX_val key);
 
-MDBX_NOTHROW_PURE_FUNCTION LIBMDBX_API int64_t mdbx_int64_from_key(const MDBX_val);
-/** end of value2key @} */
+/** \brief Get a `int64_t` value from a 8-byte key.
+ * \warning There is a Undefined behavior if the key is invalid, i.e. its
+ * length is not the expected 8 bytes, since the conversion reads a fixed
+ * number of bytes regardless of the key's actual `iov_len`.
+ * \param [in] key  The key made by \ref mdbx_key_from_int64().
+ * \returns The original `int64_t` value. */
+MDBX_NOTHROW_PURE_FUNCTION LIBMDBX_API int64_t mdbx_int64_from_key(const MDBX_val key);
+/** end of key2value @} */
 
 /** \brief Retrieve statistics for a table.
  * \ingroup c_statinfo
@@ -5059,6 +5238,12 @@ LIBMDBX_API int mdbx_put(MDBX_txn *txn, MDBX_dbi dbi, const MDBX_val *key, MDBX_
  *                           (\ref MDBX_CURRENT | \ref MDBX_NOOVERWRITE)
  *                           combination for selection particular item from
  *                           multi-value/duplicates.
+ *                           The flags are a subset of those of \ref mdbx_put():
+ *                           \ref MDBX_ALLDUPS is not applicable here and rejected
+ *                           with \ref MDBX_EINVAL, as well as \ref MDBX_APPEND
+ *                           and \ref MDBX_APPENDDUP together with
+ *                           \ref MDBX_CURRENT; the deletion (new_data = NULL)
+ *                           requires \ref MDBX_CURRENT and forbids the rest.
  *
  * \see mdbx_replace_ex()
  * \see \ref c_crud_hints "Quick reference for Insert/Update/Delete operations"
@@ -5115,6 +5300,12 @@ typedef int (*MDBX_preserve_func)(void *context, MDBX_val *target, const void *s
  *                           (\ref MDBX_CURRENT | \ref MDBX_NOOVERWRITE)
  *                           combination for selection particular item from
  *                           multi-value/duplicates.
+ *                           The flags are a subset of those of \ref mdbx_put():
+ *                           \ref MDBX_ALLDUPS is not applicable here and rejected
+ *                           with \ref MDBX_EINVAL, as well as \ref MDBX_APPEND
+ *                           and \ref MDBX_APPENDDUP together with
+ *                           \ref MDBX_CURRENT; the deletion (new_data = NULL)
+ *                           requires \ref MDBX_CURRENT and forbids the rest.
  * \param [in] preserver     The callback to preserve an original data in case
  *                           it is on a dirty page and could be overwritten.
  * \param [in] preserver_context The optional context pointer for use within the preserving callback.
@@ -5751,6 +5942,9 @@ LIBMDBX_API int mdbx_cursor_scan_from(MDBX_cursor *cursor, MDBX_predicate_func *
  *                        but not a pairs.
  * \param [in] op         A cursor operation \ref MDBX_cursor_op (only
  *                        \ref MDBX_FIRST and \ref MDBX_NEXT are supported).
+ *                        \ref MDBX_FIRST always starts from the first pair,
+ *                        whatever the cursor position; \ref MDBX_NEXT
+ *                        continues from the current position.
  *
  * \returns A non-zero error value on failure and 0 on success,
  *          some possible errors are:
@@ -6318,6 +6512,16 @@ LIBMDBX_API int mdbx_thread_unregister(const MDBX_env *env);
  * some other action. In doing so it is important that the returned code always
  * corresponds to the performed action.
  *
+ * The callback is invoked with the write transaction lock held by the calling
+ * thread. Therefore, the callback must not call mdbx functions on the same
+ * environment (in particular, must not start or end a write transaction),
+ * otherwise:
+ *  - on POSIX.1-2001/2008 systems the recursive acquisition of the write
+ *    transaction lock fails safely with \ref MDBX_EDEADLK error;
+ *  - on POSIX.1-1988/SysV systems with semaphore-based locking such a call
+ *    hangs waiting for itself;
+ *  - on Windows the recursive acquisition likely succeeds and results in
+ *    a re-entrant entry into libmdbx.
  * \param [in] env     An environment handle returned by \ref mdbx_env_create().
  * \param [in] txn     The current write transaction which internally at
  *                     the \ref MDBX_MAP_FULL condition.
