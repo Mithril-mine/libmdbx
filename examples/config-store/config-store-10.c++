@@ -32,9 +32,12 @@ int main(int argc, char **argv) {
     const std::string path = std::string(example::tmpdir()) + "/config-store-10.mdbx";
     mdbx::env::remove(path);
 
-    // EN: The durability mode is chosen from the argument (safe_nosync by default).
-    // RU: Режим долговечности выбирается из аргумента (по умолчанию — safe_nosync).
+    // EN: The durability mode is chosen from the argument; with no argument the
+    // EN:   lazy weak-tail mode is used (printed as safe_nosync).
+    // RU: Режим долговечности выбирается из аргумента; без аргумента используется
+    // RU:   ленивый режим weak-tail (печатается как safe_nosync).
     mdbx::env::operate_parameters params;
+    params.lazy_weak_tail();
     std::string mode_name = "safe_nosync";
     const std::string arg = argc > 1 ? argv[1] : "";
     if (arg == "durable") {
@@ -44,7 +47,6 @@ int main(int argc, char **argv) {
       params.half_synchronous_weak_last();
       mode_name = "nometasync";
     } else if (arg == "safe_nosync") {
-      params.lazy_weak_tail();
       mode_name = "safe_nosync";
     } else if (!arg.empty()) {
       std::cerr << "usage: config-store-10 [durable|nometasync|safe_nosync]\n";

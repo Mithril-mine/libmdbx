@@ -734,7 +734,8 @@ Build option `MDBX_LOCKING`:
 | ------------ | ------------------------------------------- | ------------- |
 | `POSIX2008`  | Robust mutexes (Linux default)              | `0x8017`      |
 | `POSIX2001`  | Shared mutexes                              | `0x8017`      |
-| `SYSV`       | Semaphores (macOS default)                  | `0xF18D`      |
+| `SYSV`       | Semaphores (the fallback default)           | `0xF81D`      |
+| `FUTEX`      | Wait-on-address robust mutexes (macOS 14.4+ targets default) | `0xF7EE` |
 | `WIN32FILES` | Windows (`LockFileEx`)                      | `0xF10C`      |
 | `POSIX1988`  | (legacy)                                    | `0xFC29`      |
 
@@ -743,8 +744,54 @@ Build option `MDBX_LOCKING`:
 > on-disk formats are byte-identical and the signature is common. The difference lies only in the
 > API features used: robust mutexes appeared in POSIX.1-2008, while the 2001 mode works with
 > plain process-shared mutexes. Consequence: a database opened in one of these two modes can be
-> continued in the other — but not with `SYSV`, `WIN32FILES`, or `POSIX1988` (their signatures
-> differ, and an LCK of such a format is rejected).
+> continued in the other — but not with `SYSV`, `FUTEX`, `WIN32FILES`, or `POSIX1988` (their
+> signatures differ; an LCK of such a format is refused with `MDBX_VERSION_MISMATCH` for as long as a
+> process of the other build has the database open, and the first open without such a process
+> re-creates the lock region by itself).
+
+> **macOS: the `FUTEX` flavour.** Darwin provides no `PTHREAD_MUTEX_ROBUST`, so for the builds
+> targeting macOS 14.4+ the auto-selection builds the robust mutex itself on the kernel's public
+> wait-on-address primitive (`os_sync_wait_on_address` in the shared mode, which works across
+> processes over the lck mapping). The lock word carries the holder's generation: the pid and a
+> random stamp that is minted once per run of a process; a forked child takes a stamp of its own,
+> so the word of a dead ancestor never passes for the child's. The stamp is random, and in the
+> one-in-two-billion case of a stamp equal to a dead predecessor's its word passes for this
+> process's own: the process then waits on it instead of taking it over — a stall, never a
+> wrongful takeover. A waiter sleeps with a timeout and,
+> when the word names another process, asks whether that process is alive by a one-byte `fcntl()`
+> lock that every opener of the environment keeps on the LCK file: the kernel drops a dead process's
+> file locks (visible across users, unlike the process-status calls), and two free probes an
+> interval apart confirm the death — a holder that is already dead at the first look is reclaimed
+> within about 20 ms, one that dies later within about two thirds of a second. A lock whose owner is
+> found dead is taken over, and the same dead-owner recovery runs as for `POSIX2008`/`SYSV`. A word
+> that names the waiter's own pid with another stamp is a leftover of an earlier process that had
+> this pid and died: it is taken over at once, without a probe, for the live processes have unique
+> pids. The try-lock (`MDBX_TXN_TRY`) never waits behind a live holder: it answers `MDBX_BUSY`
+> right after its probe, and it takes over a dead owner's lock itself once its two probes confirm
+> the death — pausing for the one 10 ms interval between them. An error of a probe or of the wait
+> is never taken for a death: it is logged, and three in a row end the acquisition. Three failed
+> probes give `MDBX_BUSY` (the call may be repeated). Three failed waits in a row, whatever their
+> kinds, end by the kind of the third: with `MDBX_BUSY` when it is a transient one (the call may be
+> repeated), with the error itself through the common failure path when the wait primitive is
+> broken (the environment becomes unusable, as with the other flavours). A process that re-used
+> the pid of a crashed holder heals the leftover at its open;
+> without the heal every other process would wait for as long as that one keeps the DB opened, for
+> its pid reads as alive. **Limits:** the death of a single thread inside a live process is not
+> detected (as with `SYSV`), and the wait primitive brings no priority inheritance; the same pid in
+> two PID namespaces, and two copies of the library in one process, are out of contract — there a
+> live holder's word has the shape of a leftover and is taken over. The liveness byte is kept
+> through the per-descriptor file locks. Where the classic per-process ones are in effect instead
+> (a build with `MDBX_USE_OFDLOCKS=0`, a file system without them, or `MDBX_DBG_LEGACY_MULTIOPEN`), a close of
+> any descriptor of the LCK file drops the byte of every environment of the process on that database: the
+> library takes it back at once, and only a preemption of the restoring thread longer than the base interval,
+> or a failed restore, can be mistaken for the process's death. Such a close is the one of a sibling
+> environment, and the one of an open refused when two threads of one process open the same database for the
+> first time concurrently; the one of an open that a failed identity check of the lock file refuses restores
+> nothing. That restore takes a sibling as it stands: one still inside its first open, which begins by
+> seizing the database exclusively, gets the cooperative locks back, and another process can open the
+> database while it still believes itself the only one.
+> The wait/wake primitives are weak-linked: on an older host `mdbx_env_create()` fails with
+> `MDBX_ENOSYS` instead of hanging.
 
 The actual compatibility check at open time uses not the raw signature but the derived
 `MDBX_LOCK_FORMAT` hash — it mixes the flavor's signature with `sizeof(reader_slot_t)` and the
@@ -890,7 +937,7 @@ matters for failures inside containers.
 
 ### 20.5. Unified Page Cache Incoherence
 
-A known issue, issue #269: incoherence of the unified page cache between processes. The protection —
+A known issue, issue [#269](https://github.com/Mithril-mine/libmdbx/issues/269): incoherence of the unified page cache between processes. The protection —
 `MDBX_FORCE_CHECK_MMAP_COHERENCY` (a build option, default 0); introduced in the 0.11.5–0.11.6
 series; the trigger counter is visible in diagnostics.
 
@@ -916,7 +963,7 @@ specific meta), `-vvvvv` (histograms). Exit code: 0 = clean.
 
 - Two-phase meta: weak/steady; recovery — selecting the last intact meta.
 - Open-for-recovery with target_meta; since 0.12.7 checks do not modify the database.
-- boot_id matters in LXC; page-cache incoherence — #269 + FORCE_CHECK.
+- boot_id matters in LXC; page-cache incoherence — [#269](https://github.com/Mithril-mine/libmdbx/issues/269) + FORCE_CHECK.
 - `mdbx_chk` — the main verification tool; see the modes above.
 
 ### 20.9. Exercises
@@ -931,7 +978,7 @@ specific meta), `-vvvvv` (histograms). Exit code: 0 = clean.
 - [ ] I can explain how recovery works without a WAL: selecting the last intact and valid meta; "half-written" transactions simply do not exist.
 - [ ] I know the purpose of `mdbx_env_open_for_recovery()` with `target_meta` and why it is not recommended in application code.
 - [ ] I understand the role of `boot_id` when rolling back weak metas, and its specifics in LXC.
-- [ ] I know about the unified page cache incoherence (#269) and the `MDBX_FORCE_CHECK_MMAP_COHERENCY` protection.
+- [ ] I know about the unified page cache incoherence ([#269](https://github.com/Mithril-mine/libmdbx/issues/269)) and the `MDBX_FORCE_CHECK_MMAP_COHERENCY` protection.
 - [ ] I can pick the right `mdbx_chk` modes (`-w`, `-d`, `-i`, `-0/-1/-2`) for the task and understand why `-d` is needed.
 - [ ] For each durability mode, I can say what will survive a power failure.
 

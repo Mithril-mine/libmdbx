@@ -1,4 +1,4 @@
-/* This file is part of the libmdbx amalgamated source code (v0.15.0-749-g935385aa at 2026-11-29T10:00:36Z),
+/* This file is part of the libmdbx amalgamated source code (v0.15.0-1096-g0b5db0246 at 2026-12-23T12:12:18Z),
  * it is the template for libmdbx's config.h
  ******************************************************************************/
 
@@ -33,6 +33,10 @@
 #ifndef MDBX_ENV_CHECKPID_AUTO
 #cmakedefine01 MDBX_ENV_CHECKPID
 #endif
+#cmakedefine MDBX_ARCH_TSO_AUTO
+#ifndef MDBX_ARCH_TSO_AUTO
+#cmakedefine01 MDBX_ARCH_TSO
+#endif
 #cmakedefine MDBX_LOCKING_AUTO
 #ifndef MDBX_LOCKING_AUTO
 #cmakedefine MDBX_LOCKING @MDBX_LOCKING@
@@ -51,6 +55,8 @@
 @MDBX_X86_CPU_FEATURES_DEFINE@
 #cmakedefine01 MDBX_ENABLE_EXCLUSIVE_FASTPATH
 #cmakedefine01 MDBX_ENABLE_BIGFOOT
+#cmakedefine01 MDBX_META_RW_ALIAS
+#cmakedefine01 MDBX_META_RW_GUARD
 #cmakedefine01 MDBX_ENABLE_PGOP_STAT
 #cmakedefine01 MDBX_ENABLE_PGET_STAT
 #cmakedefine01 MDBX_ENABLE_PROFGC

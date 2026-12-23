@@ -7,6 +7,8 @@
 // EN: Expected output (numbers are microseconds, system-dependent):
 // EN:   avg latency (us): preparation=<N> gc=<N> audit=<N> write=<N> sync=<N> ending=<N> whole=<N>
 // EN:   ok: commit latency stages collected
+// EN: The library reports commit latency in 1/65536-second ticks; the example
+// EN: converts them to microseconds before printing (1 tick = 15625/1024 us).
 // EN: On failure — message to stderr and exit 1.
 // RU: Конвейер коммита: задержка по стадиям
 // RU: Раздел учебника: Том III, глава 15, «CoW и конвейер коммита», §15.5 «Стадии конвейера».
@@ -17,6 +19,8 @@
 // RU: Ожидаемый вывод (числа — микросекунды, зависят от системы):
 // RU:   avg latency (us): preparation=<N> gc=<N> audit=<N> write=<N> sync=<N> ending=<N> whole=<N>
 // RU:   ok: commit latency stages collected
+// RU: Библиотека сообщает задержку коммита в тиках 1/65536 секунды; пример
+// RU: переводит их в микросекунды перед печатью (1 тик = 15625/1024 мкс).
 // RU: При сбое — сообщение в stderr и exit 1.
 //
 // SPDX-License-Identifier: Apache-2.0
@@ -27,6 +31,10 @@
 
 #include "common.h++"
 #include <mdbx.h++>
+
+/* The library reports commit latency in 1/65536-second ticks
+ * (MDBX_commit_latency); one tick is exactly 15625/1024 microseconds. */
+constexpr uint64_t latency_ticks_to_us(uint64_t ticks) { return ticks * 15625 / 1024; }
 
 int main() {
   try {
@@ -53,9 +61,11 @@ int main() {
       whole += lat.whole;
     }
 
-    std::cout << "avg latency (us): preparation=" << (prep / commits) << " gc=" << (gc / commits)
-              << " audit=" << (audit / commits) << " write=" << (write / commits) << " sync=" << (sync / commits)
-              << " ending=" << (ending / commits) << " whole=" << (whole / commits) << "\n";
+    std::cout << "avg latency (us): preparation=" << latency_ticks_to_us(prep / commits)
+              << " gc=" << latency_ticks_to_us(gc / commits) << " audit=" << latency_ticks_to_us(audit / commits)
+              << " write=" << latency_ticks_to_us(write / commits) << " sync=" << latency_ticks_to_us(sync / commits)
+              << " ending=" << latency_ticks_to_us(ending / commits)
+              << " whole=" << latency_ticks_to_us(whole / commits) << "\n";
 
     std::cout << "ok: commit latency stages collected\n";
     return EXIT_SUCCESS;

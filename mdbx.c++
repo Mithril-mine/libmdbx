@@ -1,4 +1,4 @@
-/* This file is part of the libmdbx amalgamated source code (v0.15.0-749-g935385aa at 2026-11-29T10:00:36Z).
+/* This file is part of the libmdbx amalgamated source code (v0.15.0-1096-g0b5db0246 at 2026-12-23T12:12:18Z).
  *
  * libmdbx (aka MDBX) is an extremely fast, compact, powerful, embeddedable, transactional key-value storage engine with
  * open-source code. MDBX has a specific set of properties and capabilities, focused on creating unique lightweight
@@ -390,12 +390,28 @@ typedef struct search_foliage_result {
 typedef size_t (*MDBX_search_branch)(const MDBX_cursor *mc, const MDBX_val *key);
 typedef sfr_t (*MDBX_search_foliage)(MDBX_cursor *mc, const MDBX_val *key);
 
-/* Comparing/ordering and length constraints */
+/* Comparing/ordering and length constraints.
+ *
+ * The instances of the shared kvx-table (env->kvs[dbi].clc) are read by
+ * arbitrary threads, while lmin/lmax and the search methods are narrowed
+ * from the search hot path (tree_search_*_configure(), the page checks,
+ * the cursor setup) by relaxed-atomic stores. Every narrowing is
+ * idempotent within a configuration, and each store site is guarded by
+ * the fallback checks (the key length within [lmin, lmax], the
+ * ordinal == lmin == lmax equality, the dupfix_size against the current
+ * bounds). So an observer facing a torn or stale pair either fails the
+ * guard - which only re-triggers the lazy re-specialization - or passes
+ * benignly: the search itself re-verifies the page content, a false pass
+ * is an empty search. The specialized dispatch is granted only under the
+ * observer's own page width (the ordinal taken from the page the
+ * observer reads), which a torn pair does not forge into an invalid
+ * comparator. The relaxed order suffices: no other data depends on the
+ * stores' visibility order. */
 typedef struct clc {
-  MDBX_cmp_func cmp; /* comparator */
-  size_t lmin, lmax; /* min/max length constraints */
-  MDBX_search_branch search_branch;
-  MDBX_search_foliage search_foliage;
+  MDBX_cmp_func cmp;             /* comparator */
+  mdbx_atomic_size_t lmin, lmax; /* min/max length constraints */
+  mdbx_atomic_uintptr_t search_branch;
+  mdbx_atomic_uintptr_t search_foliage;
   void *reserve_node_add;
   void *reserve_node_del;
 } clc_t;
@@ -479,6 +495,7 @@ enum txn_flags {
 };
 
 struct dbi_rename_undo;
+struct dbi_rebind_tracking;
 
 /* A database transaction.
  * Every operation requires a transaction handle. */
@@ -520,6 +537,11 @@ struct MDBX_txn {
   /* Отложенный undo переименований таблиц, выполненных в этой транзакции
      (см. dbi_rename_undo_t в dbi.c). */
   struct dbi_rename_undo *dbi_rename_undo;
+
+  /* Отложенный undo переключения реестра окружения при пересоздании таблицы
+     в этой транзакции (см. dbi_rebind_tracking_t в dbi.c), при commit вложенной
+     обязательство переходит к родителю. */
+  struct dbi_rebind_tracking *dbi_rebind_tracking;
 
   /* "Канареечные" маркеры/счетчики */
   MDBX_canary canary;
@@ -748,12 +770,50 @@ struct MDBX_env {
   osal_mmap_t dxb_mmap; /* The main data file */
 #define lazy_fd dxb_mmap.fd
   mdbx_filehandle_t dsync_fd, fd4meta;
+  /* The read-write ALIAS view of the datafile's meta-pages region: a second mapping/view of
+   * the same file, through which the commit without MDBX_WRITEMAP writes the metas with
+   * direct ordered stores. Exists only under the MDBX_META_RW_ALIAS build option (on by
+   * default; the option-off build runs the master's two-write pwrite protocol), i.e. the
+   * zero scrambled value below is the regular state of every option-off build. Only the
+   * XOR-scrambled base is ever stored and the decoded pointer exists only as a LOCAL of the
+   * commit-path and lifecycle functions - see the meta-rw-alias lemma of
+   * docs/engineering/libmdbx-invariants.md. */
+  struct {
+    /* Only the XOR-scrambled base is ever stored (`base ^ secret`), never the decoded
+     * pointer (see the comment above). */
+    uintptr_t scrambled;
+    /* the XOR-partner of the scrambled base, minted by meta_rw_secret_mint() */
+    uintptr_t secret;
+    /* the alias view's ACTUAL mapped length: the requested NUM_METAS-pages span clamped to the
+     * file/section sizes (a view may not exceed a section on Windows), used for every unmap,
+     * guard-span arithmetic and range assert - the clamp is decided once at the open and
+     * re-checked by every re-place, both in meta_rw_view_bytes(), and this field is its
+     * storage */
+    size_t length;
+    /* the pre-held slot's whole reservation, when the alias view was placed into it (0 = a
+     * candidate/plain placement): the POSIX unmap frees the whole reservation, the Windows one
+     * released it before the view was placed - either way the range is freed exactly once */
+    size_t slot_span;
+    /* whether the alias view was placed inside a guarded span (MDBX_META_RW_GUARD) - the
+     * destroy path must free what was actually placed, also for the unguarded fallback */
+    bool guarded;
+  } meta_rw;
 #if IS_WINDOWS
   HANDLE dxb_lock_event;
   HANDLE lck_lock_event;
 #endif                  /* Windows */
   osal_mmap_t lck_mmap; /* The lock file */
   lck_t *lck;
+  /* This environment's copy of the lock region's wipe-guard (lck_t::wipe_guard,
+   * src/layout-lck.h; the lemma `@anchor:lck-region-wipe-guard` of
+   * docs/engineering/libmdbx-invariants.md): minted by the exclusive seize of
+   * this environment (src/lck.c), adopted from the region at a cooperative
+   * attach, and compared against the region where a reader-table scan runs
+   * (mdbx_reader_list(), src/api-extra.c) - a mismatch means the region was
+   * initialized again while this environment's scan was in flight, the state
+   * of issue https://github.com/Mithril-mine/libmdbx-devel/issues/1117.
+   * Zero until the lck is set up, which the lck-less modes keep forever. */
+  uint64_t lck_wipe_guard;
   /* The cached identities of the opened files: used by the
    * neighbors-check in lck_setup(), which requires no opening of the lck-file. */
   osal_fileid_t lck_fileid, dxb_fileid;
@@ -783,9 +843,9 @@ struct MDBX_env {
   mdbx_atomic_uint32_t *dbi_seqs; /* array of dbi sequence numbers */
   unsigned maxgc_large1page;      /* Number of pgno_t fit in a single large page */
   unsigned maxgc_per_branch;
-  mdbx_pid_t registered_reader_pid; /* have liveness lock in reader table */
-  void *userctx;                    /* User-settable context */
-  MDBX_hsr_func hsr_callback;       /* Callback for kicking laggard readers */
+  mdbx_pid_t registered_livepid; /* have liveness lock (process working with DB) */
+  void *userctx;                 /* User-settable context */
+  MDBX_hsr_func hsr_callback;    /* Callback for kicking laggard readers */
   size_t madv_threshold;
 
   struct {
@@ -1452,6 +1512,14 @@ bool slice::is_printable(bool disable_utf8) const noexcept {
   static const byte range_from[] = {0x80, 0xA0, 0x80, 0x90, 0x80};
   static const byte range_to[] = {0xBF, 0xBF, 0x9F, 0xBF, 0x8F};
 
+  /* C0/C1 are N_, not X_: the documented ASCII-mode contract (the Doxygen
+   * of slice::is_printable in mdbx++/decl-slice.h++) keeps the whole lead
+   * range C0..F4 out of the printable extended codes; of these leads C0
+   * and C1 never begin a valid UTF8 sequence - the always-invalid overlong
+   * two-byte encodings - and are the only leads this map would otherwise
+   * tag X_. F5..FF are not lead bytes and stay X_. The UTF8 mode rejects
+   * C0/C1 via the default case all along, so the ASCII-mode mask test is
+   * what these entries actually change. */
   static const byte map[256] = {
       //  1   2   3   4   5   6   7   8   9   a   b   c   d   e   f
       N_, N_, N_, N_, N_, N_, N_, N_, N_, N_, N_, N_, N_, N_, N_, N_, // 00
@@ -1466,8 +1534,8 @@ bool slice::is_printable(bool disable_utf8) const noexcept {
       N_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, N_, X_, X_, // 90
       X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, // a0
       X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, // b0
-      X_, X_, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, // c0
-      C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, // df
+      N_, N_, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, // c0
+      C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, C2, // d0
       E0, E1, E1, E1, E1, E1, E1, E1, E1, E1, E1, E1, E1, ED, EE, EE, // e0
       F0, F1, F1, F1, F4, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_, X_  // f0
   };

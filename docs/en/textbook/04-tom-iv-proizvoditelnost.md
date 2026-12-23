@@ -146,7 +146,7 @@ Full code: [28-waf-batching.c++](examples/c++/28-waf-batching.c++).
 
 - Several processes open one database read-only; one — write.
 - `maxreaders` accounts for all processes; the LCK-file is shared.
-- Be careful with `boot_id` in containers; page-cache coherence (#269).
+- Be careful with `boot_id` in containers; page-cache coherence ([#269](https://github.com/Mithril-mine/libmdbx/issues/269)).
 
 ### 22.6. Scenario 6: Low latency, small transactions
 
@@ -201,7 +201,7 @@ Full code: [29-scenario-configs.c++](examples/c++/29-scenario-configs.c++).
 - [ ] I know that geometry is set with headroom and why `upper` should not be undersized.
 - [ ] I can pick a batch size matching the latency/throughput balance of a scenario.
 - [ ] I understand when `maxreaders` matters (read-heavy, multi-process reading).
-- [ ] I remember the platform traps: LockFileEx on Windows, `boot_id` in containers, page-cache coherence (#269).
+- [ ] I remember the platform traps: LockFileEx on Windows, `boot_id` in containers, page-cache coherence ([#269](https://github.com/Mithril-mine/libmdbx/issues/269)).
 - [ ] I can explain why switching to a large page for full-scan is not a silver bullet.
 
 ---
@@ -554,7 +554,7 @@ Full code: [33-profiler.c++](examples/c++/33-profiler.c++).
 ### 26.4. Typical benchmarking mistakes
 
 - **Asserts**: a debug build (`MDBX_CHECKING>0`) slows things down manyfold.
-- **Page-cache incoherence** (#269) on Linux with several processes.
+- **Page-cache incoherence** ([#269](https://github.com/Mithril-mine/libmdbx/issues/269)) on Linux with several processes.
 - **Methodology**: "small transactions + DURABLE on Windows" is LockFileEx, not the engine.
 - **Comparison without context**: mode, page, tree height, hardware.
 

@@ -52,33 +52,55 @@ int main() {
     // EN: The writer adds 10 more keys.
     // RU: Писатель добавляет ещё 10 ключей.
     std::atomic<bool> writer_done{false};
+    std::exception_ptr writer_error;
     std::thread writer([&] {
-      auto txn = env.start_write();
-      auto table = txn.open_map(nullptr);
-      for (int i = 10; i < 20; ++i) {
-        const auto key = "key." + std::to_string(i);
-        txn.insert(table, mdbx::slice(key), mdbx::slice("w"));
+      try {
+        auto txn = env.start_write();
+        auto table = txn.open_map(nullptr);
+        for (int i = 10; i < 20; ++i) {
+          const auto key = "key." + std::to_string(i);
+          txn.insert(table, mdbx::slice(key), mdbx::slice("w"));
+        }
+        txn.commit();
+      } catch (...) {
+        /* An exception escaping a std::thread calls std::terminate(): the
+         * error is captured and rethrown on the main thread after joining. */
+        writer_error = std::current_exception();
       }
-      txn.commit();
       writer_done = true;
     });
 
     // EN: Two readers work on clones of the shared snapshot.
     // RU: Два читателя работают по клонам общего снапшота.
     std::atomic<uint64_t> counts[2];
+    std::vector<std::exception_ptr> reader_errors{2};
     std::vector<std::thread> readers;
     for (int r = 0; r < 2; ++r) {
       readers.emplace_back([&, r] {
-        auto clone = base.clone();
-        auto table = clone.open_map(nullptr);
-        counts[r] = clone.get_map_stat(table).ms_entries;
-        clone.abort();
+        try {
+          auto clone = base.clone();
+          auto table = clone.open_map(nullptr);
+          counts[r] = clone.get_map_stat(table).ms_entries;
+          clone.abort();
+        } catch (...) {
+          reader_errors[r] = std::current_exception();
+        }
       });
     }
+    /* join every started thread on every exit path: an exception unwinding
+     * past a joinable std::thread calls std::terminate() */
     for (auto &t : readers)
-      t.join();
-    writer.join();
+      if (t.joinable())
+        t.join();
+    if (writer.joinable())
+      writer.join();
     base.abort();
+
+    if (writer_error)
+      std::rethrow_exception(writer_error);
+    for (const auto &e : reader_errors)
+      if (e)
+        std::rethrow_exception(e);
 
     if (counts[0] != snapshot_size || counts[1] != snapshot_size) {
       std::cerr << "FAIL: readers saw different snapshots\n";

@@ -52,15 +52,35 @@ int main() {
     // RU: (пересечение read+write на одном потоке запрещено).
     std::atomic<bool> snapshot_ready{false};
     std::atomic<bool> release_reader{false};
+    std::exception_ptr reader_error;
     std::thread reader([&] {
-      auto rtxn = env.start_read();
-      auto table = rtxn.open_map(nullptr);
-      (void)rtxn.get(table, mdbx::slice("k2"));
-      snapshot_ready = true;
-      while (!release_reader.load())
-        std::this_thread::yield();
-      rtxn.abort();
+      try {
+        auto rtxn = env.start_read();
+        auto table = rtxn.open_map(nullptr);
+        (void)rtxn.get(table, mdbx::slice("k2"));
+        snapshot_ready = true;
+        while (!release_reader.load())
+          std::this_thread::yield();
+        rtxn.abort();
+      } catch (...) {
+        /* An exception escaping a std::thread calls std::terminate(): the
+         * error is captured and rethrown on the main thread after joining. */
+        reader_error = std::current_exception();
+        snapshot_ready = true;
+        release_reader = true;
+      }
     });
+    /* join on every exit path: releasing a joinable std::thread during
+     * unwinding would call std::terminate */
+    struct reader_join_guard {
+      std::thread &t;
+      std::atomic<bool> &release;
+      ~reader_join_guard() {
+        release = true;
+        if (t.joinable())
+          t.join();
+      }
+    } reader_join{reader, release_reader};
     while (!snapshot_ready.load())
       std::this_thread::yield();
 
@@ -86,6 +106,9 @@ int main() {
 
     release_reader = true;
     reader.join();
+
+    if (reader_error)
+      std::rethrow_exception(reader_error);
 
     std::cout << "ok: reader lag observed\n";
     return EXIT_SUCCESS;

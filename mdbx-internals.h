@@ -1,4 +1,4 @@
-/* This file is part of the libmdbx amalgamated source code (v0.15.0-749-g935385aa at 2026-11-29T10:00:36Z).
+/* This file is part of the libmdbx amalgamated source code (v0.15.0-1096-g0b5db0246 at 2026-12-23T12:12:18Z).
  *
  * libmdbx (aka MDBX) is an extremely fast, compact, powerful, embeddedable, transactional key-value storage engine with
  * open-source code. MDBX has a specific set of properties and capabilities, focused on creating unique lightweight
@@ -24,7 +24,7 @@
 
 #define xMDBX_ALLOY 1 /* alloyed build */
 
-#define MDBX_BUILD_SOURCERY bec7b61ec763b91c28e309c502538e19dda5f1cf697a396ab169a4c25463a258_v0_15_0_749_g935385aa
+#define MDBX_BUILD_SOURCERY d8996f29376a15e0648a18a418bcdfc03583dc4f8aed9a7cc33f97865918e882_v0_15_0_1096_g0b5db0246
 
 #define LIBMDBX_INTERNALS
 #define MDBX_DEPRECATED
@@ -1029,6 +1029,10 @@ template <typename T, size_t N> char (&__ArraySizeHelper(T (&array)[N]))[N];
 #elif defined(_MSC_VER)
 #include <crtdbg.h>
 #define STATIC_ASSERT_MSG(expr, msg) _STATIC_ASSERT(expr)
+#elif defined(__cplusplus) && __cplusplus >= 201103L
+/* C++ has the static_assert keyword itself, including at a file/namespace
+ * scope, where the switch-fallback below would not compile. */
+#define STATIC_ASSERT_MSG(expr, msg) static_assert(expr, msg)
 #elif (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L) || __has_feature(c_static_assert)
 #define STATIC_ASSERT_MSG(expr, msg) _Static_assert(expr, msg)
 #else
@@ -1330,6 +1334,9 @@ typedef enum _SECTION_INHERIT { ViewShare = 1, ViewUnmap = 2 } SECTION_INHERIT;
 
 typedef NTSTATUS(NTAPI *MDBX_NtExtendSection)(IN HANDLE SectionHandle, IN PLARGE_INTEGER NewSectionSize);
 
+typedef NTSTATUS(NTAPI *MDBX_NtFlushBuffersFileEx)(IN HANDLE FileHandle, IN ULONG Flags, IN OPTIONAL PVOID Parameters,
+                                                   IN ULONG ParametersSize, OUT PIO_STATUS_BLOCK IoStatusBlock);
+
 typedef LSTATUS(WINAPI *MDBX_RegGetValueA)(HKEY hkey, LPCSTR lpSubKey, LPCSTR lpValue, DWORD dwFlags, LPDWORD pdwType,
                                            PVOID pvData, LPDWORD pcbData);
 
@@ -1347,6 +1354,7 @@ struct libmdbx_imports {
   osal_srwlock_t_function srwl_ReleaseExclusive;
   osal_srwlock_t_try_function srwl_TryAcquireExclusive;
   MDBX_NtExtendSection NtExtendSection;
+  MDBX_NtFlushBuffersFileEx NtFlushBuffersFileEx;
   MDBX_GetFileInformationByHandleEx GetFileInformationByHandleEx;
   MDBX_GetVolumeInformationByHandleW GetVolumeInformationByHandleW;
   MDBX_GetFinalPathNameByHandleW GetFinalPathNameByHandleW;
@@ -1445,7 +1453,10 @@ MDBX_MAYBE_UNUSED static inline void osal_fence_full(void) {
 }
 
 /* A consumer (acquire-side) fence: no later load/store may be reordered
- * before the prior reads. Must be applied after the access being ordered. */
+ * before the prior reads. Must be applied after the access being ordered.
+ * The cost is leg-dependent: the C11/builtin legs emit an acquire fence and
+ * the MSC x86 legs a compiler barrier, but the generic fallback calls
+ * osal_fence_full(), i.e. a full barrier. */
 MDBX_MAYBE_UNUSED static inline void osal_fence_consumer(void) {
 #ifdef MDBX_HAVE_C11ATOMICS
   atomic_thread_fence(memory_order_acquire);
@@ -1465,7 +1476,9 @@ MDBX_MAYBE_UNUSED static inline void osal_fence_consumer(void) {
 
 /* A producer (release-side) fence: no earlier load/store may be reordered
  * after the subsequent writes. Must be applied before the access being
- * ordered. */
+ * ordered. The cost is leg-dependent: the C11/builtin legs emit a release
+ * fence and the MSC x86 legs a compiler barrier, but the generic fallback
+ * calls osal_fence_full(), i.e. a full barrier. */
 MDBX_MAYBE_UNUSED static inline void osal_fence_producer(void) {
 #ifdef MDBX_HAVE_C11ATOMICS
   atomic_thread_fence(memory_order_release);
@@ -1636,6 +1649,45 @@ MDBX_MAYBE_UNUSED static inline uintptr_t osal_thread_self(void) {
 #endif
   return (uintptr_t)thunk;
 }
+
+/*----------------------------------------------------------------------------*/
+/* Futex-like wait-on-address primitives for the MDBX_LOCKING_FUTEX flavor.
+ * The generic robust-mutex mechanics live in src/lck-futex.c; these are the
+ * per-OS bindings, implemented in src/osal/posix/osal-futex.c (macOS 14.4+
+ * via os_sync_wait_on_address, other OSes are the future arms).
+ * The declarations follow the definitions: on Windows the binding file is
+ * not compiled at all, and no C++ TU defines these (in the amalgamated/alloy
+ * builds MDBX_INTERNAL is static, so a declaration without a definition is
+ * a -Werror). */
+#if !IS_WINDOWS && !defined(__cplusplus)
+
+/** \brief Whether the wait-on-address binding is usable on this host.
+ * The primitives may be weak-imported (macOS), so the resolved flavor could
+ * run on a host without the kernel support: then the environment creation
+ * fails with MDBX_ENOSYS instead of hanging. */
+MDBX_INTERNAL bool osal_futex_usable(void);
+
+/** \brief Blocks the calling thread until the 64-bit value at `addr` differs
+ * from `value`, or another thread/process wakes the address, or the timeout
+ * expires. The timeout must be at least one nanosecond. volatile marks the
+ * word the kernel may change behind our back.
+ * \param shared  whether the word is shared between the processes (the
+ *   mapping of the lck-file) or is private to this process (the lck-less
+ *   stub): the binding picks the matching mode, and every wait and wake of
+ *   one address must agree on it.
+ * \return 0 when the wait has been left before the timeout (woken, or the
+ *   value differs already - the caller must re-read the word in any case),
+ *   ETIMEDOUT at the expiry, otherwise an errno-like code (EINTR for spurious
+ *   wakeups, ENOMEM/EFAULT for the transient early returns of a low-memory
+ *   host, ENOSYS when unavailable). */
+MDBX_INTERNAL int osal_futex_wait(volatile void *addr, uint64_t value, uint64_t timeout_ns, bool shared);
+
+/** \brief Wakes all threads/processes waiting on the 8-byte word at `addr`
+ * (the wake must match the wait's address, size and `shared` mode).
+ * Silently does nothing when nobody is waiting. */
+MDBX_INTERNAL void osal_futex_wake_all(volatile void *addr, bool shared);
+
+#endif /* !IS_WINDOWS && !__cplusplus */
 
 /* The identity of a file: on POSIX the dev+inode pair from fstat()/stat(), on Windows the volume
  * serial number with the file index from BY_HANDLE_FILE_INFORMATION. A zeroed structure denotes
@@ -1886,6 +1938,62 @@ MDBX_INTERNAL int osal_lockfile(mdbx_filehandle_t fd, bool wait);
 MDBX_INTERNAL int osal_mmap(const int flags, osal_mmap_t *map, size_t size, const size_t limit, const unsigned options,
                             const pathchar_t *pathname4logging);
 MDBX_INTERNAL void osal_munmap(osal_mmap_t *map);
+/* The read-write alias view: a second view of the same file mapping object (the same section on
+ * Windows, the same file on POSIX), covering the first `view_bytes`. On Windows `fixed_base` is
+ * the exact address the view is mapped at (the reattach after an un-map/remap, which must keep
+ * the address for a writer frozen mid-store); on POSIX it is a pure hint (nothing reattaches
+ * there, and the hint keeps the view out of the main mapping's growth room - the POSIX mremap
+ * in place requires the range above the main mapping free). The views of one file mapping object
+ * backed by the same file are coherent (MS Learn, CreateFileMapping), so the stores through the
+ * alias are immediately visible to the readers of the main mapping. */
+MDBX_INTERNAL int osal_alias_map(const osal_mmap_t *map, size_t view_bytes, void *fixed_base, void **result_base);
+/* Releases a read-write alias view: `view_length` is the view's ACTUAL mapped length (the
+ * caller's truth, not the environment's - the unmap must work before any length is stored),
+ * `span_bytes` is the whole reservation to release when the view lives in a pre-held slot
+ * (0 = the shape's own span around the view, see osal_alias_span_bytes(); on POSIX a slot's
+ * bare reservation beyond the view goes with it, on Windows the slot's MEM_RESERVE was already
+ * released before the view was placed and is not touched here). */
+MDBX_INTERNAL int osal_alias_unmap(void *base, size_t view_length, size_t span_bytes, bool guarded);
+/* Places the alias view into a span pre-reserved by osal_address_hold() (the caller sized it
+ * the guarded or the plain shape, see osal_alias_span_bytes()): POSIX maps the view into the held
+ * reservation with MAP_FIXED (no release-remap, no race - the own-reservation pattern; the
+ * guarded shape keeps its PROT_NONE flanks); Windows releases the MEM_RESERVE span first (a
+ * section view cannot map inside a reservation) and then places the view (and the flanks, when
+ * guarded) at that address. A base-less reservation carries no documented placement (the
+ * below-the-main-mapping landing is the caller's design assumption), so the caller re-checks
+ * where the view landed and rejects a placement at or above the main mapping's base.
+ * view_bytes is the UPPER bound of the placed view: POSIX maps it as-is and relies on the
+ * caller's clamp to the file/section size, while Windows clamps it against the section
+ * internally; the ACTUAL placed length comes back through placed_bytes. slot_span_bytes is the
+ * whole pre-held reservation (the caller's sizing, the guarded or the plain shape), which the
+ * callee cannot derive from the clamped view_bytes and so takes explicitly - on POSIX the clamp
+ * may leave a bare-reservation tail inside the slot, and it is the whole slot that every failure
+ * path must release. The callee releases the whole slot on every failure and zeroes
+ * result_base/placed_bytes. */
+MDBX_INTERNAL int osal_alias_place_preheld(const osal_mmap_t *map, size_t view_bytes, size_t slot_span_bytes,
+                                           void *preheld, bool guarded, void **result_base, size_t *placed_bytes);
+/* The guarded span `[guard | view | guard]` placed at the hint's address: on POSIX one anonymous
+ * PROT_NONE reservation with the file view MAP_FIXED inside it, on Windows two flanking
+ * PAGE_NOACCESS reservations with the view mapped exactly between them (a section view cannot
+ * map inside a MEM_RESERVE range). Exists in every build: the MDBX_META_RW_GUARD option only
+ * decides whether it is used (a compile-time constant, an off build never calls it); a failed
+ * placement is reported and the caller may retry another hint or fall back to the plain
+ * osal_alias_map(). */
+MDBX_INTERNAL int osal_alias_guard_map(const osal_mmap_t *map, size_t view_bytes, uintptr_t hint, void **result_base);
+/* The guard span's flanks: inaccessible pages placed around the alias view by the
+ * MDBX_META_RW_GUARD builds, to trap a stray write beyond the view. */
+#define META_RW_ALIAS_GUARD_BYTES (256 * 1024)
+/* The whole span a guarded shape occupies around its view: the two flanks plus the view. */
+MDBX_MAYBE_UNUSED static inline size_t osal_alias_span_bytes(size_t view_bytes, bool guarded) {
+  return guarded ? 2 * (size_t)META_RW_ALIAS_GUARD_BYTES + view_bytes : view_bytes;
+}
+/* Reserves an address range of inaccessible pages: a non-zero `hint` requests the exact
+ * placement (reported through `held_base`), zero lets the system choose a free region. No
+ * placement is documented for a base-less reservation; the below-the-main-mapping landing of
+ * dxb_setup()'s slot is the caller's design assumption, which the caller verifies after the
+ * place. osal_address_release() frees it. */
+MDBX_INTERNAL int osal_address_hold(uintptr_t hint, size_t bytes, void **held_base);
+MDBX_INTERNAL int osal_address_release(void *base, size_t bytes);
 #define MDBX_MRESIZE_MAY_MOVE txn_mapmove_allowed
 #define MDBX_MRESIZE_MAY_UNMAP txn_unmap_allowed
 #define MDBX_MRESIZE_MAY_SHRINK txn_shrink_allowed
@@ -2021,6 +2129,30 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #define MDBX_ENV_CHECKPID_CONFIG MDBX_STRINGIFY(MDBX_ENV_CHECKPID)
 #endif /* MDBX_ENV_CHECKPID */
 
+/** The target architecture provides the TSO (Total Store Ordering) memory model: x86 and SPARC do,
+ * most others (arm64, riscv, ppc, mips) are weaker. Today this option no longer affects the engine's
+ * code paths: since the stepped write of the meta (issues
+ * https://github.com/Mithril-mine/libmdbx-devel/issues/710 and
+ * https://github.com/Mithril-mine/libmdbx/issues/380) the commit discipline is the same on every
+ * architecture, and the option remains only as the build-info report item of `mdbx_build.options`.
+ * Its removal is the owner's decision.
+ */
+#ifndef MDBX_ARCH_TSO
+#if defined(__ia32__) || defined(__amd64__) || defined(__sparc__) || defined(__sparc64__)
+/* x86, x86-64 and SPARC (32/64) provide the TSO memory model */
+#define MDBX_ARCH_TSO 1
+#else
+#define MDBX_ARCH_TSO 0
+#endif
+/** The build-info report item of the MDBX_ARCH_TSO option: "AUTO=N" when resolved
+ * by the autodetection, "N" when set explicitly by the user. */
+#define MDBX_ARCH_TSO_CONFIG "AUTO=" MDBX_STRINGIFY(MDBX_ARCH_TSO)
+#elif !(MDBX_ARCH_TSO == 0 || MDBX_ARCH_TSO == 1)
+#error MDBX_ARCH_TSO must be defined as 0 or 1
+#else
+#define MDBX_ARCH_TSO_CONFIG MDBX_STRINGIFY(MDBX_ARCH_TSO)
+#endif /* MDBX_ARCH_TSO */
+
 /** Controls checking transaction owner thread against misuse transactions from
  * other threads. */
 #ifndef MDBX_TXN_CHECKOWNER
@@ -2088,12 +2220,39 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #error MDBX_ENABLE_BIGFOOT must be defined as 0 or 1
 #endif /* MDBX_ENABLE_BIGFOOT */
 
-/** Enables fast deletion by whole b-tree branches feature. */
-#ifndef MDBX_ENABLE_BUNCHES_REMOVAL
-#define MDBX_ENABLE_BUNCHES_REMOVAL 1
-#elif !(MDBX_ENABLE_BUNCHES_REMOVAL == 0 || MDBX_ENABLE_BUNCHES_REMOVAL == 1)
-#error MDBX_ENABLE_BUNCHES_REMOVAL must be MDBX_ENABLE_BUNCHES_REMOVAL as 0 or 1
-#endif /* MDBX_ENABLE_BUNCHES_REMOVAL */
+/** Commits the metas of a writable non-WRITEMAP environment through a read-write alias of the
+ * meta-pages region: an extra mapping of the same file's first NUM_METAS pages, through which
+ * the commit makes its direct ordered stores (the L6 protocol of `meta_update_begin/-end`),
+ * with one idempotent `pwrite()` carrying only the durability. This saves one buffered
+ * `pwrite()` of a meta page against the option-off two-write draft-then-commit protocol (a
+ * write-through one on the Windows exclusive fastpath); the synchronous durability step (the
+ * dsync identity write or the fdatasync tail) stays in both transports. The price: the process
+ * then holds a WRITABLE view of the metas outside the main mapping, so the wild-write
+ * protection is lost - a stray store through a stale decoded pointer damages the metas (the
+ * guarded span of \ref MDBX_META_RW_GUARD traps only writes beyond the alias view, not
+ * through it); a failed reattach of the alias around a remap/resize (or a failed re-placement
+ * after the main mapping's move) retires the alias with an ERROR logged - the environment
+ * degrades to the two-write `pwrite()` transport and keeps working - and an alias the system
+ * placed may cap further mapsize raises with a repeatable MDBX_UNABLE_EXTEND_MAPSIZE. On by
+ * default, i.e. the alias transport is the default behavior and the option-off build runs the
+ * master's temporary two-write `pwrite()` protocol; see the `meta-rw-alias` lemma of
+ * docs/engineering/libmdbx-invariants.md. */
+#ifndef MDBX_META_RW_ALIAS
+#define MDBX_META_RW_ALIAS 1
+#elif !(MDBX_META_RW_ALIAS == 0 || MDBX_META_RW_ALIAS == 1)
+#error MDBX_META_RW_ALIAS must be defined as 0 or 1
+#endif /* MDBX_META_RW_ALIAS */
+
+/** Places the read-write alias of the meta pages (the commit without MDBX_WRITEMAP) inside a
+ * guarded span `[guard | view | guard]` of inaccessible pages, to trap a stray write beyond the
+ * alias view or a use of a stale decoded pointer. A debugging aid, on by default: the span
+ * reserves extra address space around every such environment's alias, which exists only under
+ * \ref MDBX_META_RW_ALIAS (without it the option has nothing to guard and is pinned off). */
+#ifndef MDBX_META_RW_GUARD
+#define MDBX_META_RW_GUARD 1
+#elif !(MDBX_META_RW_GUARD == 0 || MDBX_META_RW_GUARD == 1)
+#error MDBX_META_RW_GUARD must be defined as 0 or 1
+#endif /* MDBX_META_RW_GUARD */
 
 /** Disable some checks to reduce an overhead and detection probability of
  * database corruption to a values closer to the LMDB. */
@@ -2165,7 +2324,8 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
  *
  * 0/OFF = Historical behavior: the data file is opened with ShareMode == 0 and
  * the overlapped write-through / dsync handles are not opened at all, so an
- * exclusive durable env commits through lazy writes + FlushFileBuffers (~2x
+ * exclusive durable env commits through lazy writes + the per-commit flush
+ * (the granular osal_fsync(); its historical FlushFileBuffers() shape was ~2x
  * slower, see https://github.com/Mithril-mine/libmdbx-devel/issues/179).
  *
  * 1/ON = The exclusive env uses the very same i/o path as a non-exclusive one.
@@ -2261,10 +2421,12 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 
 /** MDBX_CHECK_MEMZEROLEN controls guards for mem(...)-family calls with a
  * possibly-zero length: ASAN/UBSAN/MEMCHECK tools treat such calls as UB,
- * while the actual platforms handle the zero-length case internally. */
+ * while the actual platforms handle the zero-length case internally. The raw-UBSan probe is a
+ * Clang/GCC 14+ builtin — see the MDBX_UNALIGNED_OK ladder comment and
+ * https://github.com/Mithril-mine/libmdbx-devel/issues/1053; older GCC requires ENABLE_UBSAN. */
 #ifndef MDBX_CHECK_MEMZEROLEN
 #if defined(ENABLE_MEMCHECK) || defined(ENABLE_UBSAN) || defined(ENABLE_ASAN) || defined(__SANITIZE_ADDRESS__) ||      \
-    defined(__SANITIZE_UNDEFINED__)
+    defined(__SANITIZE_UNDEFINED__) || __has_feature(undefined_behavior_sanitizer)
 #define MDBX_CHECK_MEMZEROLEN 1
 #elif defined(__GLIBC__) || defined(_MSC_VER) || defined(__MINGW__) || defined(__ANDROID_API__) ||                     \
     defined(__APPLE__) || defined(_DARWIN_C_SOURCE) || defined(__FreeBSD__) || defined(__NetBSD__) ||                  \
@@ -2355,6 +2517,49 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 /** POSIX-2008 Robust Mutexes for \ref MDBX_LOCKING */
 #define MDBX_LOCKING_POSIX2008 2008
 
+/** Futex-like wait-on-address robust mutexes: the lock
+ * word carries the holder's generation (a per-process stamp and the pid), a
+ * waiter waits with a timeout, probes the liveness of a foreign owner and
+ * steals the lock from a dead one. The generic mechanics are OS-agnostic
+ * (src/lck-futex.c), each OS is bound through the osal wait-on-address
+ * primitives (src/osal/posix/osal-futex.c); currently only macOS 14.4+
+ * (os_sync_wait_on_address) is bound.
+ *
+ * With this locking a call that waits for the write-transaction lock or for
+ * the lock of the reader table (a read transaction takes the latter as well)
+ * may answer \ref MDBX_BUSY in borderline situations. Such an answer is not
+ * a failure of the environment: the environment stays usable and the next
+ * attempt proceeds - a retry is the remedy.
+ * - A blocking take (a transaction started without \ref MDBX_TXN_TRY, and
+ *   every other call that returns the outcome of a wait for one of these
+ *   locks) answers \ref MDBX_BUSY when the liveness probe of a foreign
+ *   holder fails three times in a row, or when the wait primitive fails
+ *   three times in a row and the last failure is a transient one (the host
+ *   is short of memory); every such failure is logged.
+ * - A non-blocking take (\ref MDBX_TXN_TRY, \ref mdbx_txn_lock() with
+ *   `dont_wait=true`, and the rest) answers \ref MDBX_BUSY at the first
+ *   failure of the liveness probe or of the wait primitive of its
+ *   confirmation pause: it does not wait behind a holder whose liveness it
+ *   could not establish. Such a take pauses only to confirm that a holder
+ *   of another process is dead before taking its lock over, and the pause
+ *   is about 10 milliseconds.
+ *
+ * One of the methods of \ref MDBX_LOCKING */
+#define MDBX_LOCKING_FUTEX 6
+
+/* The MDBX_LOCKING_FUTEX flavor is bound through the osal wait-on-address
+ * primitives, and so far only the macOS binding exists: an explicit request
+ * for it is refused for any other OS/SDK at preprocessing time - Windows
+ * included, whose leg below would otherwise redefine the choice quietly -
+ * rather than failing obscurely at the open. Only a request is checked here:
+ * the auto-selection below never asks for the flavor elsewhere. */
+#if defined(MDBX_LOCKING) && MDBX_LOCKING == MDBX_LOCKING_FUTEX
+#if !defined(__APPLE__) || !__has_include(<os/os_sync_wait_on_address.h>)
+#error                                                                                                                 \
+    "The MDBX_LOCKING_FUTEX (wait-on-address) locking has no binding for this OS/SDK yet, see src/osal/posix/osal-futex.c"
+#endif
+#endif /* MDBX_LOCKING_FUTEX binding availability */
+
 /** Advanced: Choices the locking implementation (autodetection by default). */
 #if IS_WINDOWS
 #define MDBX_LOCKING MDBX_LOCKING_WIN32FILES
@@ -2371,8 +2576,23 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
  * on a process death and the owner's pid stays detectable in the lock
  * word. The POSIX-2001 mutexes remain available opt-in, for the setups
  * where the System V IPC is unusable, but they provide no dead-writer
- * recovery (see the textbook's "Lock Implementations" and #565). */
-#if defined(EOWNERDEAD) && _POSIX_THREAD_PROCESS_SHARED >= 200809L &&                                                  \
+ * recovery (see the textbook's "Lock Implementations" and https://github.com/Mithril-mine/libmdbx-devel/issues/565). */
+#if defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) &&                                                          \
+    __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 140400 && __has_include(<os/os_sync_wait_on_address.h>)
+/* Darwin provides no PTHREAD_MUTEX_ROBUST at all, so the robust behavior is
+ * built by the MDBX_LOCKING_FUTEX flavor itself on top of the kernel's
+ * futex-like wait-on-address primitive (macOS 14.4 and later; the shared
+ * mode works across the processes over the shared lck-file mapping). The
+ * auto-selection engages only for the builds targeting macOS 14.4 or
+ * newer (the deployment target, not the SDK version): a build with an
+ * older target keeps the System V locking and runs on the older hosts,
+ * while a 14.4+-targeted one is guaranteed the kernel support at runtime.
+ * The compiler defines __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ for the
+ * macOS targets only, so the other Apple targets (iOS, tvOS, watchOS, where
+ * the primitive has its own availability ages) keep their previous choice.
+ * See src/lck-futex.c and src/osal/posix/osal-futex.c. */
+#define MDBX_LOCKING MDBX_LOCKING_FUTEX
+#elif defined(EOWNERDEAD) && _POSIX_THREAD_PROCESS_SHARED >= 200809L &&                                                \
     ((defined(_POSIX_THREAD_ROBUST_PRIO_INHERIT) && _POSIX_THREAD_ROBUST_PRIO_INHERIT > 0) ||                          \
      (defined(_POSIX_THREAD_ROBUST_PRIO_PROTECT) && _POSIX_THREAD_ROBUST_PRIO_PROTECT > 0) ||                          \
      defined(PTHREAD_MUTEX_ROBUST) || defined(PTHREAD_MUTEX_ROBUST_NP)) &&                                             \
@@ -2383,7 +2603,7 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 /* Bionic declares the System V semaphore functions only since the API
  * level 26, so below it the SYSV fallback is unbuildable and the
  * POSIX-2001 process-shared mutexes are the only choice (without the
- * dead-owner recovery, see #565). */
+ * dead-owner recovery, see https://github.com/Mithril-mine/libmdbx-devel/issues/565). */
 #if !defined(__ANDROID_API__) || __ANDROID_API__ >= 26
 #define MDBX_LOCKING MDBX_LOCKING_SYSV
 #else
@@ -2416,6 +2636,7 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #else
 #define MDBX_LOCKING_CONFIG MDBX_STRINGIFY(MDBX_LOCKING)
 #endif /* MDBX_LOCKING */
+
 #endif /* !Windows */
 
 /** Advanced: Using POSIX OFD-locks (autodetection by default). */
@@ -2584,7 +2805,18 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 /** Controls allowing of unaligned access; the value is the maximum size
  * in bytes of a word that could be accessed unaligned. */
 #ifndef MDBX_UNALIGNED_OK
-#if defined(__ALIGNED__) || defined(__SANITIZE_UNDEFINED__) || defined(ENABLE_UBSAN)
+/* Sanitizer builds must take the aligned access forms: the deliberate unaligned widening
+ * of the 64-bit meta-page fields (the on-disk format puts them at offsets 4 modulo 8, since
+ * PAGEHDRSZ is 20 and meta_t cannot be 8-aligned without a format change) is tolerated by
+ * the platforms but reported by UBSan. Modern GCC and Clang do not define
+ * __SANITIZE_UNDEFINED__, so raw -fsanitize=undefined builds are detected by the
+ * __has_feature() probe, safe everywhere owing to the preface.h stub. The probe is a
+ * builtin on Clang and GCC 14+ only: older GCC (mingw gcc 13 included) stubs it to 0,
+ * such builds are not covered by the detection and require ENABLE_UBSAN; the
+ * ENABLE_UBSAN define serves the CMake/make forms and any sanitizer flavor the probe
+ * does not see. See https://github.com/Mithril-mine/libmdbx-devel/issues/1053 */
+#if defined(__ALIGNED__) || defined(__SANITIZE_UNDEFINED__) || defined(ENABLE_UBSAN) ||                                \
+    __has_feature(undefined_behavior_sanitizer)
 #define MDBX_UNALIGNED_OK 0 /* no unaligned access allowed */
 #elif defined(__ARM_FEATURE_UNALIGNED)
 #define MDBX_UNALIGNED_OK 4 /* ok unaligned for 32-bit words */
@@ -2732,7 +2964,6 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #endif /* MDBX_64BIT_CAS */
 
 #if defined(__cplusplus)
-#define MDBX_HAVE_C11ATOMICS
 #include <atomic>
 #if defined(__CODEGEARC__)
 /* Embarcadero: Clang falls back to a broken Dinkumware <stdatomic.h>/<cstdatomic>
@@ -2774,17 +3005,8 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #define memory_order_release __ATOMIC_RELEASE
 #define memory_order_seq_cst __ATOMIC_SEQ_CST
 #endif
-#define MDBX_HAVE_C11ATOMICS
 /* #endif __CODEGEARC__ */
 
-#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L || __has_extension(c_atomic)) &&                       \
-    !defined(__STDC_NO_ATOMICS__) &&                                                                                   \
-    (__GNUC_PREREQ(4, 9) || __CLANG_PREREQ(3, 8) || !(defined(__GNUC__) || defined(__clang__)))
-#include <stdatomic.h>
-#define MDBX_HAVE_C11ATOMICS
-/* endif C11 atomics */
-
-#elif defined(__GNUC__) || defined(__clang__)
 #elif defined(_MSC_VER)
 #pragma warning(disable : 4163) /* 'xyz': not available as an intrinsic */
 #pragma warning(disable : 4133) /* 'function': incompatible types - from                                               \
@@ -2801,11 +3023,20 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline uint32_t osal_bswap32
 #include <libkern/OSAtomic.h>
 /* #endif __APPLE__ */
 
-#else
+#elif !defined(__GNUC__) && !defined(__clang__)
 #error FIXME atomic-ops
-#endif
+#endif /* compiler */
 
 #endif /* !__cplusplus */
+
+/* The availability of the standard-atomics and the presence of the `c11a`
+ * members are decided by the public header (mdbx.h, MDBX_ATOMIC_C11A): the
+ * atomic-capable union types are defined there, in one copy for both the
+ * public structures (MDBX_cache_entry_t) and the internal ones, and only
+ * aliased below. */
+#if defined(MDBX_ATOMIC_C11A)
+#define MDBX_HAVE_C11ATOMICS
+#endif /* MDBX_ATOMIC_C11A */
 
 typedef enum mdbx_memory_order {
   mo_Relaxed,
@@ -2813,50 +3044,28 @@ typedef enum mdbx_memory_order {
   /* , mo_SequentialConsistency */
 } mdbx_memory_order_t;
 
-typedef union {
-  volatile uint32_t weak;
-#if defined(__cplusplus)
-  std::atomic<uint32_t> c11a;
-#elif defined(MDBX_HAVE_C11ATOMICS)
-  volatile _Atomic uint32_t c11a;
-#endif /* MDBX_HAVE_C11ATOMICS */
-} mdbx_atomic_uint32_t;
-
-typedef union {
-  MDBX_ALIGNAS(8) volatile uint64_t weak;
-#if defined(__cplusplus)
-  std::atomic<uint64_t> c11a;
-#else
-#if defined(MDBX_HAVE_C11ATOMICS)
-  volatile _Atomic uint64_t c11a;
-#endif                                    /* MDBX_HAVE_C11ATOMICS */
-#if !MDBX_64BIT_CAS || !MDBX_64BIT_ATOMIC /* || MDBX_WORDBITS < 64 */
-  __anonymous_struct_extension__ struct {
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    mdbx_atomic_uint32_t low, high;
-#elif __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    mdbx_atomic_uint32_t high, low;
-#else
-#error "FIXME: Unsupported byte order"
-#endif /* __BYTE_ORDER__ */
-  };
-#endif /* !MDBX_64BIT_CAS || !MDBX_64BIT_ATOMIC */
-#endif /* __cplusplus */
-} mdbx_atomic_uint64_t;
+typedef MDBX_atomic_uint32_t mdbx_atomic_uint32_t;
+typedef MDBX_atomic_uint64_t mdbx_atomic_uint64_t;
 
 /* Word-size atomic, i.e. 32-bit on 32-bit platforms and 64-bit on 64-bit ones.
  * Derived from size_t so it naturally follows the address-space width: the
- * probe-bus counters only need to track operations bounded by the address
- * space / DB geometry, and avoiding a 64-bit RMW on 32-bit platforms keeps the
- * instrumentation cheap. */
+ * probe-bus counters and the shared clc slot length constraints only need to
+ * track values bounded by the address space / DB geometry, and avoiding a
+ * 64-bit RMW on 32-bit platforms keeps the access cheap. */
+typedef MDBX_atomic_size_t mdbx_atomic_size_t;
+
+/* Pointer-width atomic, holds a pointer as uintptr_t rather than size_t: a
+ * memory model may size pointers wider than size_t, so the atomically
+ * accessed pointer fields - the search-method pointers of the shared clc
+ * slots - use this variant. */
 typedef union {
-  volatile size_t weak;
+  volatile uintptr_t weak;
 #if defined(__cplusplus)
-  std::atomic<size_t> c11a;
+  std::atomic<uintptr_t> c11a;
 #elif defined(MDBX_HAVE_C11ATOMICS)
-  volatile _Atomic size_t c11a;
+  volatile _Atomic uintptr_t c11a;
 #endif /* MDBX_HAVE_C11ATOMICS */
-} mdbx_atomic_size_t;
+} mdbx_atomic_uintptr_t;
 
 #ifdef MDBX_HAVE_C11ATOMICS
 
@@ -2883,6 +3092,10 @@ typedef union {
 #define mo_c11_load(fence)                                                                                             \
   (((fence) == mo_Relaxed)          ? memory_order_relaxed                                                             \
    : ((fence) == mo_AcquireRelease) ? memory_order_acquire                                                             \
+                                    : memory_order_seq_cst)
+#define mo_c11_rmw(fence)                                                                                              \
+  (((fence) == mo_Relaxed)          ? memory_order_relaxed                                                             \
+   : ((fence) == mo_AcquireRelease) ? memory_order_acq_rel                                                             \
                                     : memory_order_seq_cst)
 
 #endif /* MDBX_HAVE_C11ATOMICS */
@@ -3178,6 +3391,16 @@ MDBX_MAYBE_UNUSED MDBX_NOTHROW_PURE_FUNCTION static inline bool is_subpage(const
  * one. */
 #define MDBX_LOCK_VERSION 8
 
+/* The waiters flag of the FUTEX flavor's 64-bit lock word (the flavor's arm
+ * below): the top bit, raised by a waiter that stops waiting without a wake
+ * and cleared by every write that frees the word or takes it over. The
+ * constant is defined for every flavor - it is a part of that flavor's
+ * lock-file format, no other flavor's layout builds on it - so the testing
+ * API's mirror (MDBX_TST_LCK_WAITERS_FLAG of tests/api.h) is pinned against
+ * it on every flavor, without a flavor cut; the flavor's own stamp mask
+ * below keeps deriving from it. */
+#define LCK_FUTEX_WAITERS_FLAG (UINT64_C(1) << 63)
+
 #if MDBX_LOCKING == MDBX_LOCKING_WIN32FILES
 
 #define MDBX_LCK_SIGN UINT32_C(0xF10C)
@@ -3196,6 +3419,26 @@ typedef pthread_mutex_t osal_ipclock_t;
 
 #define MDBX_LCK_SIGN UINT32_C(0xFC29)
 typedef sem_t osal_ipclock_t;
+
+#elif MDBX_LOCKING == MDBX_LOCKING_FUTEX
+
+/* The robust mutex is built by libmdbx itself on the osal wait-on-address
+ * primitives: the 64-bit owner word carries the holder's generation - a
+ * per-process stamp and the pid, {stamp31 << 32 | pid32} - and, in its top
+ * bit, the flag that somebody may be waiting for the release; 0 means
+ * unlocked. The flag lives in the word the release replaces, so the release
+ * learns it by its own CAS: one location, no order needed between two. The
+ * stamp discriminates the words of a re-used pid: a word naming our pid with
+ * another generation's stamp is provably a leftover of a dead predecessor.
+ * The generic mechanics live in src/lck-futex.c. */
+#define MDBX_LCK_SIGN UINT32_C(0xF7EE)
+/* The layout of the word: the waiters flag (above) in the top bit, the stamp
+ * of the holder's generation in the 31 bits under it, the pid in the low 32. */
+/* The stamp takes every bit between the flag and the pid. */
+#define LCK_FUTEX_STAMP_MASK (uint32_t)((LCK_FUTEX_WAITERS_FLAG >> 32) - 1)
+typedef struct osal_ipclock {
+  mdbx_atomic_uint64_t owner; /* {waiters:1 | stamp31 << 32 | pid32}, 0 = unlocked */
+} osal_ipclock_t;
 
 #else
 #error "FIXME"
@@ -3266,10 +3509,16 @@ typedef struct pgops {
     uint32_t flushes;
     /* Попытки пнуть тормозящих читателей */
     uint32_t kicks;
-    /* Максимальная замеченная разница между последним и самым старым читаемым MVCC-снимками */
-    uint32_t max_reader_lag;
+    /* Максимальная замеченная разница между последним и самым старым читаемым MVCC-снимками.
+     * Оба максимума ниже — диагностика, как счётчики pgops: писатели сериализованы
+     * writer-локом (детент-скан читателей выполняется только под lck_txn_lock),
+     * конкурентная сторона — RO-читатели значений (mdbx_gc_info(), latency-копия
+     * при завершении транзакции), и атомарный тип снимает формальную гонку данных
+     * значения с ними. Потери обновлений load-compare-store терпимы для диагностики
+     * и были бы гонкой RMW лишь у гипотетического будущего lock-free сканера. */
+    mdbx_atomic_uint32_t max_reader_lag;
     /* Максимальное замеченное количество страниц удерживаемых от переработки из-за чтения старых MVCC-снимков */
-    uint32_t max_retained_pages;
+    mdbx_atomic_uint32_t max_retained_pages;
   } gc_prof;
 } pgop_stat_t;
 
@@ -3393,6 +3642,41 @@ typedef struct shared_lck {
    * to avoid latency spikes during mdbx_env_sync_ex() in an asynchronous out-of-transaction execution case. */
   atomic_pgno_t presync_threshold;
 
+  /* The wipe-guard of the lock region, the permanent sentinel against a second
+   * initialization of the region under a live reader-table scan - the lemma
+   * `@anchor:lck-region-wipe-guard` of docs/engineering/libmdbx-invariants.md,
+   * the incident of issue https://github.com/Mithril-mine/libmdbx-devel/issues/1117.
+   * A fresh random non-zero value is minted at every exclusive seize, right after
+   * the memset wipe (src/lck.c, `@anchor:lck-region-wipe-guard-mint`), and every
+   * environment holds its own copy (MDBX_env::lck_wipe_guard): minted at its own
+   * seize, adopted from the region at a cooperative attach
+   * (`@anchor:lck-region-wipe-guard-adopt`). A reader-table scan holds no lock,
+   * so a second initialization while it is in flight was architecturally
+   * possible and undetectable - the mid-wipe slot shapes pass every existing
+   * check (the liveness probes see a live pid, the double-read validation sees
+   * a stable state) - now a guard mismatch at a scan proves the second
+   * initialization and panics with both values (src/api-extra.c,
+   * `@anchor:lck-region-wipe-guard-verify`).
+   *
+   * The field lives in the bytes that were the struct's padding before the first
+   * cacheline boundary. The format-neutrality of that placement rests on three
+   * legs: the ordinary placement arithmetic - the field is declared inside the
+   * first section, whose tail the ALIGNAS'd `pgops` rounds up to the cacheline
+   * boundary, so while the section fits, no following offset moves; the
+   * STATIC_ASSERT below pins `offsetof(lck_t, pgops) == MDBX_CACHELINE_SIZE`,
+   * so any growth of the first section - the guard's own widening or a new
+   * member - fails the build instead of silently shifting the boundary and
+   * every offset behind it; and a change of a later member shifts the offsets
+   * that the MDBX_LOCK_FORMAT signature is composed from, caught at attach by
+   * the `os_and_format` check (MDBX_VERSION_MISMATCH). Therefore the lock-file
+   * format does not change and no upgrade path is needed. A region
+   * created by a build without the guard carries zero here until its next
+   * exclusive seize, and an environment attached to it holds the same zero
+   * copy, so a mismatch stays impossible until a guarded build initializes the
+   * region; zero therefore means "no guard yet" and the minted value is never
+   * allowed to be zero. */
+  mdbx_atomic_uint64_t wipe_guard;
+
   MDBX_ALIGNAS(MDBX_CACHELINE_SIZE) /* cacheline ----------------------------*/
 
   /* Statistics of costly ops of all (running, completed and aborted)
@@ -3407,6 +3691,8 @@ typedef struct shared_lck {
 #endif /* MDBX_LOCKING > 0 */
 
   atomic_txnid_t cached_oldest_txnid;
+  /* No production reader (only the checking-build assertion in
+   * mvcc_snapshot_oldest_rw()); the field stays for the lck-file format. */
   mdbx_atomic_uint64_t cached_oldest_retired;
 
   /* Timestamp of entering an out-of-sync state. Value is represented in a
@@ -3443,6 +3729,18 @@ typedef struct shared_lck {
    * This always records the maximum count, it is not decremented
    * when readers release their slots. */
   mdbx_atomic_uint32_t rdt_length;
+
+/* The "nothing changed" value of the reader-table rescan signal below. */
+#define NOTHING_CHANGED_SIGNATURE MDBX_TETRAD('N', 'o', 'n', 'e')
+
+  /* The reader-table rescan signal: a pure on/off flag with no payload, the domain is
+   * {NOTHING_CHANGED_SIGNATURE, true(1), false(0)}. The oldest-snapshot caches of
+   * mvcc_snapshot_oldest_ro/rw() read it as "rescan required" while the value differs from
+   * the signature; the gc_alloc_ex() gate reads it in the ==true form, so the false written
+   * by dxb_sync_locked() after the refresh is not a rescan for it. All accesses are relaxed:
+   * the signal carries no ordering, a lost or delayed one self-heals on the next change or
+   * scan, and the scan itself re-reads the reader table with its own acquire double-read
+   * protocol. */
   mdbx_atomic_uint32_t rdt_refresh_flag;
 
 #if FLEXIBLE_ARRAY_MEMBERS
@@ -3459,6 +3757,14 @@ typedef struct shared_lck {
 } lck_t;
 
 #define MDBX_LOCK_MAGIC ((MDBX_MAGIC << 8) + MDBX_LOCK_VERSION)
+
+/* Pins the position of the first cacheline boundary, the one the wipe-guard's
+ * placement relies on: while the first section fits under it, no member after
+ * `pgops` moves, and neither do the offsets that MDBX_LOCK_FORMAT is composed
+ * from nor sizeof(lck_t). Any growth of the first section - the wipe-guard's
+ * own widening or a new member - shifts `pgops` and fails this assert: a build
+ * break here, not a silent format change (the `wipe_guard` comment above). */
+STATIC_ASSERT(offsetof(lck_t, pgops) == MDBX_CACHELINE_SIZE);
 
 #define MDBX_READERS_LIMIT 32767
 

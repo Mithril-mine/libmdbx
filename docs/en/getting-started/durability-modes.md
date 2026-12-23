@@ -42,7 +42,11 @@ steady flush are configurable: `mdbx_env_set_syncbytes()` (by the written
 volume) and `mdbx_env_set_syncperiod()` (by timeout); the current thresholds
 are visible in `mdbx_env_info_ex`. The asynchronous `mdbx_env_sync_ex()` /
 `mdbx_env_sync_poll()` let the application initiate a flush at a convenient
-moment.
+moment. Both calls perform their work on the calling thread: `nonblock` only
+avoids waiting for the writer lock, it does not move the I/O anywhere; the
+`syncbytes`/`syncperiod` thresholds are checked at commits and explicit sync
+calls, not by a background timer — nothing flushes while the application is
+idle.
 
 ## WRITEMAP
 

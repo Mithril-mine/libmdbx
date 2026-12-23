@@ -31,10 +31,16 @@ if(NOT DEFINED ENABLE_MEMCHECK)
 endif()
 
 include(CheckLibraryExists)
-check_library_exists(gcov __gcov_dump "" HAVE_GCOV)
-if(NOT HAVE_GCOV)
+check_library_exists(gcov __gcov_dump "" HAVE_GCOV_DUMP)
+if(HAVE_GCOV_DUMP)
+  set(HAVE_GCOV TRUE)
+else()
   # __gcov_flush was the pre-GCC-7 entry point; __gcov_dump replaced it.
-  check_library_exists(gcov __gcov_flush "" HAVE_GCOV)
+  # A separate result variable: check_library_exists() skips a check when its
+  # result variable is already defined, so reusing HAVE_GCOV here would
+  # prevent the fallback from ever running.
+  check_library_exists(gcov __gcov_flush "" HAVE_GCOV_FLUSH)
+  set(HAVE_GCOV ${HAVE_GCOV_FLUSH})
 endif()
 
 option(ENABLE_GCOV "Enable integration with gcov, a code coverage program" OFF)

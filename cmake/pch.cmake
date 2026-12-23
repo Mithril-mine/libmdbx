@@ -18,10 +18,14 @@
 #
 # REUSE_FROM requires the compile flags of the anchor and of every reusing
 # target to match: the same C++ standard, the same include dirs and the same
-# PIC/PIE mode. The anchor mirrors the consumers' flags (passed as arguments),
-# and a consumer whose flags differ (e.g. an MDBX_PROBES one) simply does not
-# reuse the PCH — GCC then falls back to a normal compile without an error, so
-# this is safe.
+# PIC/PIE mode. The anchor mirrors the consumers' flags (passed as arguments).
+# Compile definitions are not compared, and the compilers part ways there: GCC
+# refuses the PCH of a consumer whose definition affects it (an error under
+# -Werror) and keeps it otherwise (the MDBX_PROBES ones are referred to by no
+# header of the PCH), while Clang keeps the PCH and replays the consumer's -D
+# after the macros of the headers inside it. So a definition that a header of
+# the PCH branches on is given to the anchor as well (cmake/testing.cmake,
+# MDBX_TEST_EXPECT_LOCKING).
 
 # mdbx_add_pch_anchor(<name> <header> <anchor_source>
 #                     [CXX_STANDARD <n>]
@@ -34,10 +38,19 @@
 # PCH is disabled (MDBX_ENABLE_PCH=OFF), CMake < 3.16, or the C++ compiler is
 # not loaded, the macro is a no-op and no anchor library is created.
 #
-# The standard, include dirs and (PRIVATE) link libraries are applied to the
-# anchor so the precompiled header is produced with the same flags the
-# consumers compile with. The anchor is linked PRIVATE so the dependency does
-# not propagate to consumers (they link the library themselves).
+# The standard and the include dirs are applied to the anchor so the
+# precompiled header is produced with the same flags the consumers compile
+# with (the same holds for the PIC/PIE mode below). The anchor must never
+# carry an engine library: a PRIVATE dependency of a static anchor does not
+# stay private - CMake re-appends it to every consumer's link line (via
+# $<LINK_ONLY:...>, after the direct positions), which duplicates the direct
+# dependency the consumers already carry and which the Apple ld reports as
+# the "ignoring duplicate libraries" warnings. Consumers link the engine
+# libraries themselves; the anchor gets only what precompiling its header
+# needs - the include dirs and, where they are reachable no other way, the
+# non-engine link items via LINK (PUBLIC; it merges into the consumers'
+# normal ordering and deduplicates, unlike LINK_PRIVATE - see the warning
+# below).
 #
 # This is a macro (not a function) on purpose: it must create the anchor
 # library and the <name>_apply macro in the *calling* scope, so both become
@@ -54,8 +67,14 @@ macro(mdbx_add_pch_anchor name header anchor_source)
       target_link_libraries(${name} PUBLIC ${PCH_LINK})
     endif()
     if(PCH_LINK_PRIVATE)
-      # The anchor is only a PCH carrier, its consumers already link the
-      # library themselves, so the PRIVATE dependency must not propagate.
+      # Warning: a PRIVATE dependency of this static anchor still reaches
+      # every consumer's link line - CMake re-appends it via $<LINK_ONLY:...>
+      # after the anchor - and duplicates the direct position of a consumer
+      # that links the library itself (the Apple ld reports the duplicate as
+      # an "ignoring duplicate libraries" warning). The option stays part of
+      # the macro's interface, but the engine libraries are never handed
+      # here: their consumers link them directly (cmake/testing.cmake,
+      # examples/CMakeLists.txt).
       target_link_libraries(${name} PRIVATE ${PCH_LINK_PRIVATE})
     endif()
     # The consumers are executables: with CMAKE_POSITION_INDEPENDENT_CODE on

@@ -105,7 +105,7 @@ Full code: [34-rules-counter.c++](examples/c++/34-rules-counter.c++).
 - `boot_id` is taken into account when rolling back weak metas; in LXC — shared/missing.
 - `/dev/shm` (tmpfs): create with headroom; `ENOSPC` from `fallocate()` can be ignored;
   since 0.13.8 fallocate protects against SIGBUS.
-- Page cache: unified page cache incoherency (#269) — `MDBX_FORCE_CHECK_MMAP_COHERENCY`.
+- Page cache: unified page cache incoherency ([#269](https://github.com/Mithril-mine/libmdbx/issues/269)) — `MDBX_FORCE_CHECK_MMAP_COHERENCY`.
 - `mincore`/`madvise(MADV_NOHUGEPAGE)` — opting out of THP.
 - Linux < 4.x: `mdbx_env_create()` → `MDBX_INCOMPATIBLE`.
 
@@ -379,7 +379,7 @@ sync/stat/defrag/close`) from a thread not owning the writing transaction.
 ### 30.6. Step-by-step algorithm: DB corruption
 
 1. `mdbx_chk -w -vvv` — localize (meta? tree? GC? order?).
-2. Check the environment: `boot_id` (LXC?), page cache incoherency (#269, `incoherence`).
+2. Check the environment: `boot_id` (LXC?), page cache incoherency ([#269](https://github.com/Mithril-mine/libmdbx/issues/269), `incoherence`).
 3. One meta corrupted → `mdbx_chk -1/-2` + `-T` (switch to a valid one).
 4. `MDBX_WANNA_RECOVERY` → read-write or `mdbx_env_open_for_recovery()` (since 0.12.7 it does not modify the database).
 5. Recovery checks are safe; restore from backup (`mdbx_copy`).

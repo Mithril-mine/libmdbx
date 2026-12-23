@@ -191,7 +191,7 @@ rebuilding the application.
 
 | Option                  | Meaning                                                                                                                   |
 | ----------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `MDBX_LOCKING`          | Locking implementation: `POSIX2008` (Linux, default), `POSIX2001`, `SYSV` (macOS default), `WIN32FILES` (Windows)          |
+| `MDBX_LOCKING`          | Locking implementation: `POSIX2008` (Linux, default), `FUTEX` (macOS 14.4+ targets, default), `SYSV`, `POSIX2001`, `WIN32FILES` (Windows) |
 | `MDBX_CHECKING`         | Level of internal checks/assertions (−1…3). `2`/`3` are very slow — for debugging only                                     |
 | `MDBX_FORCE_ASSERTIONS` | Deprecated option (equivalent to `MDBX_CHECKING=2`); prefer `MDBX_CHECKING`                                                |
 | `MDBX_ENABLE_BIGFOOT`   | Chains of GC records for very large frees; enabled by default on 64-bit builds                                             |

@@ -41,11 +41,16 @@ int main() {
     mdbx::env::remove(path);
     mdbx::env_managed env = example::env_open(path);
 
+    /* The keys are zero-padded to a fixed width: unpadded keys sort
+     * lexicographically, and "k500" would then fall between "k50" and "k51",
+     * removing 553 records instead of the advertised 500. */
+    auto key_of = [](int i) { return "k" + std::to_string(1000000 + i).substr(1); };
+
     {
       auto txn = env.start_write();
       auto table = txn.open_map(nullptr);
       for (int i = 0; i < 1000; ++i)
-        txn.insert(table, mdbx::slice("k" + std::to_string(i)), mdbx::slice("value"));
+        txn.insert(table, mdbx::slice(key_of(i)), mdbx::slice("value"));
       txn.commit();
     }
 
@@ -73,13 +78,13 @@ int main() {
 
     // EN: Bunch deletion: everything from the current position to the end.
     // RU: Удаление «гроздьями»: всё от текущей позиции до конца.
-    cur.to_key_exact(mdbx::slice("k500"));
+    cur.to_key_exact(mdbx::slice(key_of(500)));
     const size_t removed = cur.erase_bunch(mdbx::cursor::bunch_delete::delete_after_including);
     std::cout << "bunch delete removed " << removed << " items\n";
 
     txn.commit();
 
-    if (pairs != 1000 || removed < 500) {
+    if (pairs != 1000 || removed != 500) {
       std::cerr << "FAIL: unexpected bulk results\n";
       return EXIT_FAILURE;
     }

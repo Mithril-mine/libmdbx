@@ -1288,15 +1288,32 @@ and `structure.md`.*
 - The lock file is separate from the database file and lives next to it. It is
   mapped in the shared memory (`shared_lck`, `src/layout-lck.h`).
 - The lock-file signature/version **depends on the locking flavour**
-  (`MDBX_LOCKING`): `MDBX_LCK_SIGN` = `0xF10C` (WIN32FILES), `0xF18D` (SYSV),
-  `0x8017` (POSIX2001/2008), `0xFC29` (POSIX1988) — `src/layout-lck.h`. The LCK
+  (`MDBX_LOCKING`): `MDBX_LCK_SIGN` = `0xF10C` (WIN32FILES), `0xF81D` (SYSV),
+  `0x8017` (POSIX2001/2008), `0xFC29` (POSIX1988), `0xF7EE` (FUTEX, macOS
+  14.4+) — `src/layout-lck.h`. The LCK
   checksum includes `sizeof(reader_slot_t)` — `src/layout-lck.h`.
 - Flavours are defined in `src/options.h`: `MDBX_LOCKING_WIN32FILES=-1`,
-  `MDBX_LOCKING_SYSV=5`, `MDBX_LOCKING_POSIX1988=1988`,
+  `MDBX_LOCKING_SYSV=5`, `MDBX_LOCKING_FUTEX=6`, `MDBX_LOCKING_POSIX1988=1988`,
   `MDBX_LOCKING_POSIX2001=2001`, `MDBX_LOCKING_POSIX2008=2008`.
+- In the `FUTEX` flavour the LCK carries no kernel primitive: `wrt_lock` and
+  `rdt_lock` are 64-bit words (`osal_ipclock_t`: the owner's generation —
+  `{stamp31, pid32}`, 0 = free — and, in the top bit, a waiters flag that
+  spares the release its wake call when nobody waits).
+  A waiter sleeps on the word through the OS wait-on-address primitive
+  (`src/osal/posix/osal-futex.c`); a word of another process is probed by the
+  owner's process-liveness byte, and two free probes at least 10 ms apart hand the lock
+  over, followed by the same dead-owner recovery as `SYSV`. The stamp is
+  a random nonce of the process, re-minted in a forked child, so the leftover
+  of a dead predecessor that had the same pid is told from a live holder's
+  word: such a leftover is taken over at once, or healed at the open of the
+  process that re-uses the pid.
 - The LCK format is **versioned separately from the data format**: changing
   `shared_lck`/`reader_slot_t` breaks only concurrent access to an already
-  opened database, not the data file itself.
+  opened database, not the data file itself. The upgrade path is the open
+  itself: while a process of another build holds the lock region, an open of
+  this build fails with `MDBX_VERSION_MISMATCH`; the first open that finds the
+  region free takes it exclusively and re-initializes it — after a clean
+  close and after a crash alike.
 
 ## 19. The reader table (RLT) and the reader slot
 
@@ -1384,7 +1401,7 @@ reuse.
   affects only `MDBX_SYNC_DURABLE` (`mdbx.h`).
 - **Unified page cache incoherence**: the `MDBX_FORCE_CHECK_MMAP_COHERENCY`
   guard (`src/page-iov.c`; build option, default 0) — a workaround for issue
-  #269, introduced in the 0.11.5–0.11.6 series.
+  [#269](https://github.com/Mithril-mine/libmdbx/issues/269), introduced in the 0.11.5–0.11.6 series.
 
 ## 24. Automatic synchronization
 

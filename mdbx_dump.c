@@ -1,4 +1,4 @@
-/* This file is part of the libmdbx amalgamated source code (v0.15.0-749-g935385aa at 2026-11-29T10:00:36Z).
+/* This file is part of the libmdbx amalgamated source code (v0.15.0-1096-g0b5db0246 at 2026-12-23T12:12:18Z).
  *
  * libmdbx (aka MDBX) is an extremely fast, compact, powerful, embeddedable, transactional key-value storage engine with
  * open-source code. MDBX has a specific set of properties and capabilities, focused on creating unique lightweight
@@ -662,10 +662,12 @@ int main(int argc, char *argv[]) {
   fflush(stdout);
   if (ferror(stdout)) {
     /* The dump stream swallowed a write error earlier, so the output is
-     * incomplete; report it instead of pretending a successful dump. */
+     * incomplete; report it instead of pretending a successful dump. The
+     * normal enumeration ends with MDBX_NOTFOUND - the output error wins
+     * there too, or the switch below would turn it into a success. */
     if (!quiet)
       fprintf(stderr, "%s: failed to write dump output\n", prog);
-    if (err == MDBX_SUCCESS)
+    if (err == MDBX_SUCCESS || err == MDBX_NOTFOUND)
       err = MDBX_EIO;
   }
 

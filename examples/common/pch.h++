@@ -6,8 +6,11 @@
 // EN: ~55 example binaries via target_precompile_headers(REUSE_FROM ...).
 // EN:
 // EN: Keep this header free of any project-local define that is not set for
-// EN: every consumer: REUSE_FROM requires the compile flags of all reusing
-// EN: targets to match the anchor target exactly.
+// EN: every consumer: REUSE_FROM compares no compile definitions - GCC
+// EN: refuses the PCH of a consumer that carries one a header here refers
+// EN: to, and Clang keeps the PCH but replays the consumer's definition
+// EN: after the macros of the headers inside it. See cmake/pch.cmake and
+// EN: tests/ut/pch.h++.
 // RU: Прекомпилируемый заголовок, общий для всех примеров учебника на C++.
 // RU: Собирает заголовки, которые включает каждый пример (общие хелперы
 // RU: примеров, C++ API libmdbx и общую часть стандартной библиотеки), чтобы
@@ -15,8 +18,11 @@
 // RU: в examples/CMakeLists.txt) и переиспользовались всеми ~55 бинарниками
 // RU: примеров через target_precompile_headers(REUSE_FROM ...).
 // RU: Не добавляйте сюда локальных определений, которые задаются не для всех
-// RU: потребителей: REUSE_FROM требует точного совпадния флагов компиляции
-// RU: якоря и всех переиспользующих целей.
+// RU: потребителей: REUSE_FROM не сравнивает определения компиляции - GCC
+// RU: отказывает в PCH потребителю, у которого есть определение, на которое
+// RU: ссылается заголовок здесь, а Clang сохраняет PCH, но повторяет
+// RU: определение потребителя поверх макросов заголовков внутри него.
+// RU: См. cmake/pch.cmake и tests/ut/pch.h++.
 //
 // SPDX-License-Identifier: Apache-2.0
 

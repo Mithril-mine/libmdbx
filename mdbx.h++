@@ -1,4 +1,4 @@
-﻿/// This file is part of the libmdbx amalgamated source code (v0.15.0-749-g935385aa at 2026-11-29T10:00:36Z).
+﻿/// This file is part of the libmdbx amalgamated source code (v0.15.0-1096-g0b5db0246 at 2026-12-23T12:12:18Z).
 /// \file mdbx.h++
 /// \brief The libmdbx C++ API header file.
 ///
@@ -245,6 +245,21 @@
 #else
 #define MDBX_IF_CONSTEXPR
 #endif /* MDBX_IF_CONSTEXPR */
+
+/** Workaround for the compilers without support of the C++23 `if consteval`:
+ * expands to the `if` statement that is true during constant evaluation.
+ * In the absence of any constant-evaluation query (C++17 and older, where
+ * the MDBX_CXX20_CONSTEXPR functions are plain `inline`) expands to
+ * `if (false)`, i.e. always takes the else-branch. */
+#if defined(DOXYGEN)
+#define MDBX_IF_CONSTEVAL if consteval
+#elif defined(__cpp_if_consteval) && __cpp_if_consteval >= 202106L
+#define MDBX_IF_CONSTEVAL if consteval
+#elif defined(__cpp_lib_is_constant_evaluated) && __cpp_lib_is_constant_evaluated >= 201811L
+#define MDBX_IF_CONSTEVAL if (::std::is_constant_evaluated())
+#else
+#define MDBX_IF_CONSTEVAL if (false)
+#endif /* MDBX_IF_CONSTEVAL */
 
 #if defined(DOXYGEN) || (__has_cpp_attribute(fallthrough) && (!defined(__clang__) || __clang__ > 4)) ||                \
     __cplusplus >= 201703L
@@ -818,27 +833,45 @@ MDBX_DECLARE_EXCEPTION(laggard_reader);
 [[noreturn]] LIBMDBX_API void throw_bad_value_size();
 [[noreturn]] LIBMDBX_API void throw_incomparable_cursors();
 
-static MDBX_CXX14_CONSTEXPR size_t check_length(size_t bytes) {
-  if (MDBX_UNLIKELY(bytes > size_t(MDBX_MAXDATASIZE)))
+/// \brief The unsigned integer type for address arithmetic, guaranteed to
+/// hold both `std::uintptr_t` and `std::size_t` without truncation on any
+/// architecture.
+/// \note Deliberately an integer domain, not a pointer alias: the name
+/// states the integer role and does not clash with the `addr_t` typedef
+/// of some platform headers.
+/* the pre-C++14 `std::conditional<...>::type` spelling: the C++ API layer
+ * targets C++11 as well */
+using addr_uint_t = std::conditional<sizeof(std::uintptr_t) >= sizeof(std::size_t), std::uintptr_t, std::size_t>::type;
+
+/// \brief Checks the given length/size and throws `std::length_error`
+/// if it exceeds \ref MDBX_MAXDATASIZE.
+/// \param bytes  The value to be checked, in the `mdbx::addr_uint_t` wide
+/// domain: the sums of several checked values are formed without truncation
+/// on the memory models where pointers are wider than `size_t`.
+/// \returns The checked value as `size_t`: it is bounded by
+/// \ref MDBX_MAXDATASIZE and thus fits losslessly in every `size_t`.
+static MDBX_CXX14_CONSTEXPR size_t check_length(addr_uint_t bytes) {
+  if (MDBX_UNLIKELY(bytes > addr_uint_t(MDBX_MAXDATASIZE)))
     MDBX_CXX20_UNLIKELY throw_max_length_exceeded();
-  return bytes;
+  return static_cast<size_t>(bytes);
 }
 
-static MDBX_CXX14_CONSTEXPR size_t check_length(size_t headroom, size_t payload) {
-  return check_length(check_length(headroom) + check_length(payload));
+static MDBX_CXX14_CONSTEXPR size_t check_length(addr_uint_t headroom, addr_uint_t payload) {
+  return check_length(addr_uint_t(check_length(headroom)) + check_length(payload));
 }
 
-MDBX_MAYBE_UNUSED static MDBX_CXX14_CONSTEXPR size_t check_length(size_t headroom, size_t payload, size_t tailroom) {
-  return check_length(check_length(headroom, payload) + check_length(tailroom));
+MDBX_MAYBE_UNUSED static MDBX_CXX14_CONSTEXPR size_t check_length(addr_uint_t headroom, addr_uint_t payload,
+                                                                  addr_uint_t tailroom) {
+  return check_length(addr_uint_t(check_length(headroom, payload)) + check_length(tailroom));
 }
 
 /// \brief The only length allowed for a null pointer: zero.
 /// A null pointer with a non-zero length would dereference address zero;
 /// it is rejected with \ref bad_value_size.
-MDBX_MAYBE_UNUSED static MDBX_CXX14_CONSTEXPR size_t check_nullptr_length(size_t bytes) {
+MDBX_MAYBE_UNUSED static MDBX_CXX14_CONSTEXPR size_t check_nullptr_length(addr_uint_t bytes) {
   if (MDBX_UNLIKELY(bytes != 0))
     MDBX_CXX20_UNLIKELY throw_bad_value_size();
-  return bytes;
+  return static_cast<size_t>(bytes);
 }
 
 /// end of cxx_exceptions @}
@@ -1208,7 +1241,9 @@ struct LIBMDBX_API_TYPE slice : public ::MDBX_val {
   /// checks that content bytes are printable ASCII-7 characters or a valid UTF8
   /// sequences. Otherwise, if `disable_utf8` is `true` function checks that
   /// content bytes are printable extended 8-bit ASCII codes, but never the
-  /// UTF8 lead bytes (C2..DF, E0..EF and F0..F4).
+  /// UTF8 lead bytes: their lead-byte ranges are C0..DF, E0..EF and F0..F4,
+  /// and of these leads C0 and C1 never begin a valid UTF8 sequence, so
+  /// they are never printable in either mode.
   /// \returns `true` if the content is printable.
   MDBX_NOTHROW_PURE_FUNCTION bool is_printable(bool disable_utf8 = false) const noexcept;
 
@@ -1262,11 +1297,17 @@ struct LIBMDBX_API_TYPE slice : public ::MDBX_val {
 
   /// \brief Returns casted to pointer to byte an address of data.
   /// \returns The read-only pointer to the first byte.
+  MDBX_CXX11_CONSTEXPR const byte *const_byte_ptr() const noexcept;
+  /// \brief Returns casted to pointer to byte an address of data.
+  /// \returns The read-only pointer to the first byte.
   MDBX_CXX11_CONSTEXPR const byte *byte_ptr() const noexcept;
   /// \brief Returns casted to pointer to byte an address of data.
   /// \returns The mutable pointer to the first byte.
   MDBX_CXX11_CONSTEXPR byte *byte_ptr() noexcept;
 
+  /// \brief Returns casted to pointer to byte an end of data.
+  /// \returns The read-only pointer just after the last byte.
+  MDBX_CXX11_CONSTEXPR const byte *const_end_byte_ptr() const noexcept;
   /// \brief Returns casted to pointer to byte an end of data.
   /// \returns The read-only pointer just after the last byte.
   MDBX_CXX11_CONSTEXPR const byte *end_byte_ptr() const noexcept;
@@ -1276,11 +1317,17 @@ struct LIBMDBX_API_TYPE slice : public ::MDBX_val {
 
   /// \brief Returns casted to pointer to char an address of data.
   /// \returns The read-only pointer to the first byte.
+  MDBX_CXX11_CONSTEXPR const char *const_char_ptr() const noexcept;
+  /// \brief Returns casted to pointer to char an address of data.
+  /// \returns The read-only pointer to the first byte.
   MDBX_CXX11_CONSTEXPR const char *char_ptr() const noexcept;
   /// \brief Returns casted to pointer to char an address of data.
   /// \returns The mutable pointer to the first byte.
   MDBX_CXX11_CONSTEXPR char *char_ptr() noexcept;
 
+  /// \brief Returns casted to pointer to char an end of data.
+  /// \returns The read-only pointer just after the last byte.
+  MDBX_CXX11_CONSTEXPR const char *const_end_char_ptr() const noexcept;
   /// \brief Returns casted to pointer to char an end of data.
   /// \returns The read-only pointer just after the last byte.
   MDBX_CXX11_CONSTEXPR const char *end_char_ptr() const noexcept;
@@ -1290,11 +1337,18 @@ struct LIBMDBX_API_TYPE slice : public ::MDBX_val {
 
   /// \brief Return a pointer to the beginning of the referenced data.
   /// \returns The read-only pointer to the data.
+  MDBX_CXX11_CONSTEXPR const void *const_data() const noexcept;
+  /// \brief Return a pointer to the beginning of the referenced data.
+  /// \returns The read-only pointer to the data.
   MDBX_CXX11_CONSTEXPR const void *data() const noexcept;
   /// \brief Return a pointer to the beginning of the referenced data.
   /// \returns The mutable pointer to the data.
   MDBX_CXX11_CONSTEXPR void *data() noexcept;
 
+  /// \brief Return a pointer to the end of the referenced data.
+  /// \details An iterator-style pointer (one past the last byte).
+  /// \returns The read-only pointer just after the last byte.
+  MDBX_CXX11_CONSTEXPR const byte *const_end() const noexcept;
   /// \brief Return a pointer to the end of the referenced data.
   /// \details An iterator-style pointer (one past the last byte).
   /// \returns The read-only pointer just after the last byte.
@@ -1578,7 +1632,13 @@ struct LIBMDBX_API_TYPE slice : public ::MDBX_val {
   /// \brief Checks the slice is valid: returns `false` only if it has a null
   /// data pointer and a non-zero length.
   /// \returns `true` if the slice is valid.
-  MDBX_CXX11_CONSTEXPR bool is_valid() const noexcept { return !(iov_base == nullptr && iov_len != 0); }
+  MDBX_CXX11_CONSTEXPR bool is_valid() const noexcept {
+    /* poisoned in constant evaluation under GCC + UBSan (GCC PR 71962),
+     * like is_pointer_within()'s fixed guards: see the known-gap note of
+     * the lemma cxx-api-address-arithmetic-domain in
+     * `docs/engineering/cxx-api.md` before reaching it from constexpr */
+    return !(iov_base == nullptr && iov_len != 0);
+  }
 
   /// \brief Builds an invalid slice that refers to a null address and has
   /// the maximal length. The deliberately corrupted state flows through all
@@ -2007,14 +2067,15 @@ struct LIBMDBX_API to_hex {
 
   /// \brief Returns the buffer size in bytes needed for hexadecimal
   /// dump of a passed slice.
-  /// \returns The required buffer size in bytes.
+  /// \returns The required buffer size in bytes, or `SIZE_MAX` when the estimate does not fit into `size_t`.
   MDBX_CXX11_CONSTEXPR size_t envisage_result_length() const noexcept {
     /* The math is done in 64 bits to avoid a 32-bit size_t overflow: the
      * source length is limited by MDBX_MAXDATASIZE, so on 64-bit targets the
-     * result always fits in size_t, while on 32-bit ones only a small
-     * wrap_width could make it exceed size_t. Such demand is unsatisfiable
-     * in practice (it would require an absurd wrap_width for a 2 Gb source),
-     * so the maximal size_t value is returned instead of a wrapped estimate. */
+     * result always fits in size_t, while on 32-bit ones the plain estimate
+     * of the largest source (4 294 836 224) is just 131 071 below UINT32_MAX
+     * and wrap widths up to 32767 already push the demand past it. A wrapped
+     * estimate would be silently undersized, so the maximal size_t value is
+     * returned instead. */
     const uint64_t bytes = uint64_t(source.length()) << 1;
     const uint64_t whole = wrap_width ? bytes + bytes / wrap_width : bytes;
     return whole < SIZE_MAX ? size_t(whole) : SIZE_MAX;
@@ -2074,7 +2135,7 @@ struct LIBMDBX_API to_base58 {
 
   /// \brief Returns the buffer size in bytes needed for
   /// [Base58](https://en.wikipedia.org/wiki/Base58) dump of passed slice.
-  /// \returns The required buffer size in bytes.
+  /// \returns The required buffer size in bytes, or `SIZE_MAX` when the estimate does not fit into `size_t`.
   MDBX_CXX11_CONSTEXPR size_t envisage_result_length() const noexcept {
     /* The math is done in 64 bits to avoid a 32-bit size_t overflow, see
      * the same-named method of to_hex for the details. */
@@ -2136,10 +2197,13 @@ struct LIBMDBX_API to_base64 {
 
   /// \brief Returns the buffer size in bytes needed for
   /// [Base64](https://en.wikipedia.org/wiki/Base64) dump of passed slice.
-  /// \returns The required buffer size in bytes.
+  /// \returns The required buffer size in bytes, or `SIZE_MAX` when the estimate does not fit into `size_t`.
   MDBX_CXX11_CONSTEXPR size_t envisage_result_length() const noexcept {
-    const size_t bytes = (source.length() + 2) / 3 * 4;
-    return wrap_width ? bytes + bytes / wrap_width : bytes;
+    /* The math is done in 64 bits to avoid a 32-bit size_t overflow, see
+     * the same-named method of to_hex for the details. */
+    const uint64_t bytes = (uint64_t(source.length()) + 2) / 3 * 4;
+    const uint64_t whole = wrap_width ? bytes + bytes / wrap_width : bytes;
+    return whole < SIZE_MAX ? size_t(whole) : SIZE_MAX;
   }
 
   /// \brief Fills the buffer by [Base64](https://en.wikipedia.org/wiki/Base64)
@@ -2523,15 +2587,132 @@ struct default_capacity_policy {
 /// \brief Type tag for delivered buffer template classes.
 struct buffer_tag {};
 
+/// \brief Checks whether the pointer `p` points inside the half-open range
+/// `[first, last)`, i.e. `first <= p < last`, including `first` itself
+/// but excluding `last`.
+///
+/// \tparam T  The pointee type; all three arguments must be pointers to it.
+/// \param p     The pointer to be checked.
+/// \param first The beginning of the range (inclusive).
+/// \param last  The end of the range (exclusive).
+/// \returns `true` if `p` is within `[first, last)`, `false` otherwise,
+/// including any pointer outside the range on either side.
+///
+/// \note The result is well-defined for any three pointers, including ones
+/// to unrelated objects: at run time the comparison is performed via the
+/// `mdbx::addr_uint_t` converted addresses, so there is no undefined behaviour
+/// of subtracting or ordering unrelated pointers.
+/// \note `constexpr`-qualifier is honoured with a limitation inherited from
+/// the language itself: during constant evaluation the pointers must point
+/// into the same object and be non-null, since unrelated or null pointers
+/// are not comparable there.
+/// \note A future standard `std::is_pointer_within()` could be delegated to
+/// once a library ships it, but the standard form's preconditions reject
+/// past-the-end pointers, which this one must accept.
+template <typename T>
+MDBX_NOTHROW_PURE_FUNCTION MDBX_CXX20_CONSTEXPR bool is_pointer_within(const T *p, const T *first,
+                                                                       const T *last) noexcept {
+  MDBX_IF_CONSTEVAL {
+    /* the same-object comparison is the only form that stays a constant
+     * expression on every leg: a null-equality guard is rejected by GCC
+     * under `-fsanitize=undefined` (observed on 15.3) during constant
+     * evaluation when the operand points to a function-local static object
+     * (the sanitizer leaks into the evaluator, GCC PR 71962 class), and a
+     * null `p` is unordered against real pointers there ([expr.rel],
+     * unspecified result). The else-leg handles null and unrelated pointers
+     * at run time. */
+    return first <= p && p < last;
+  }
+  else {
+    /* modular arithmetic over the converted addresses: no pointer
+     * subtraction, so unrelated pointers are compared without UB and
+     * "before the beginning" just wraps to a huge value */
+    const addr_uint_t up = reinterpret_cast<addr_uint_t>(p);
+    const addr_uint_t ub = reinterpret_cast<addr_uint_t>(first);
+    const addr_uint_t ue = reinterpret_cast<addr_uint_t>(last);
+    return up - ub < ue - ub;
+  }
+}
+
+/// \brief Checks whether the pointer `p` points inside the closed range
+/// `[first, last]`, i.e. `first <= p <= last`, including both `first` and
+/// `last` themselves.
+///
+/// \tparam T  The pointee type; all three arguments must be pointers to it.
+/// \param p     The pointer to be checked.
+/// \param first The beginning of the range (inclusive).
+/// \param last  The end of the range (inclusive).
+/// \returns `true` if `p` is within `[first, last]`, `false` otherwise,
+/// including the one-past-the-range pointer.
+///
+/// \note Unlike the strict \ref is_pointer_within this one does not delegate
+/// to `::std::is_pointer_within`: the standard function is half-open and
+/// cannot be used here, since forming `last + 1` may produce an invalid
+/// pointer.
+/// \note The result is well-defined for any three pointers, including ones
+/// to unrelated objects: at run time the comparison is performed via the
+/// `mdbx::addr_uint_t` converted addresses, so there is no undefined behaviour
+/// of subtracting or ordering unrelated pointers.
+/// \note `constexpr`-qualifier is honoured with a limitation inherited from
+/// the language itself: during constant evaluation the pointers must point
+/// into the same object and be non-null, since unrelated or null pointers
+/// are not comparable there.
+template <typename T>
+MDBX_NOTHROW_PURE_FUNCTION MDBX_CXX20_CONSTEXPR bool is_pointer_within_inclusive(const T *p, const T *first,
+                                                                                 const T *last) noexcept {
+  /* no delegation to the standard function, see the note above */
+  MDBX_IF_CONSTEVAL {
+    /* no null-equality guard, for the same reason as is_pointer_within():
+     * the same-object comparisons are the only constant form */
+    return first <= p && p <= last;
+  }
+  else {
+    /* the strict form's modular arithmetic over the converted addresses,
+     * only the comparison predicate differs: same cost, and a null `p`
+     * (the zero up-end) just wraps to a huge value */
+    const addr_uint_t up = reinterpret_cast<addr_uint_t>(p);
+    const addr_uint_t ub = reinterpret_cast<addr_uint_t>(first);
+    const addr_uint_t ue = reinterpret_cast<addr_uint_t>(last);
+    return up - ub <= ue - ub;
+  }
+}
+
+/// \brief The difference of two pointers into the same array as a byte
+/// offset: during constant evaluation it is the legal same-array pointer
+/// difference, at run time it is computed on the `mdbx::addr_uint_t` converted
+/// addresses.
+/// \tparam T  The pointee type; both arguments must be pointers to it.
+/// \param a  The pointer to subtract from (the farther one for a positive result).
+/// \param b  The pointer to subtract.
+/// \returns The number of bytes from `b` to `a`.
+/// \note The integer run-time form is what the optimizer can range-track
+/// when the same-array constraint is supplied by the branchless
+/// \ref is_pointer_within_inclusive predicate: the raw pointer-difference
+/// form leaves the value-range propagator with a poisoned range (the
+/// possible null is in it once the null-anchor branch is gone) and bred
+/// bogus out-of-bounds diagnostics downstream.
+template <typename T>
+MDBX_NOTHROW_PURE_FUNCTION MDBX_CXX20_CONSTEXPR addr_uint_t addr_diff(const T *a, const T *b) noexcept {
+  MDBX_IF_CONSTEVAL { return static_cast<addr_uint_t>(a - b) * sizeof(T); }
+  else {
+    return addr_uint_t(reinterpret_cast<std::uintptr_t>(a)) - reinterpret_cast<std::uintptr_t>(b);
+  }
+}
+
 /// \brief The chunk of data stored inside the buffer or located outside it.
 ///
 /// \note Unlike the base `slice`, a buffer by default owns its content: the
 /// constructors from strings/views copy the bytes (freestanding modality), so
-/// there are no lifetime requirements on the source. The `make_reference=true`
-/// overloads switch to slice-like behavior: the buffer just refers to external
-/// data, which must outlive the buffer (the same temporary-lifetime rules as
-/// for `slice` apply). The rvalue-string constructor steals the string's
-/// storage and leaves the source empty.
+/// there are no lifetime requirements on the source. A copy of a buffer — the
+/// copy constructor, the buffer/range/string-source constructors and
+/// `buffer_pair_spec` — always detaches from the source's storage: an empty or
+/// null source yields a freestanding empty copy. Only the copy constructor and
+/// the `buffer_pair_spec` constructors let the deliberately invalid state
+/// (`slice::invalid()`) flow by reference; the range/string-source constructors
+/// reject it. The `make_reference=true` overloads switch to slice-like behavior:
+/// the buffer just refers to external data, which must outlive the buffer (the
+/// same temporary-lifetime rules as for `slice` apply). The rvalue-string
+/// constructor steals the string's storage and leaves the source empty.
 template <class ALLOCATOR, typename CAPACITY_POLICY>
 class MDBX_MSVC_DECLSPEC_EMPTY_BASES buffer : public slice, public buffer_tag {
 public:
@@ -2699,9 +2880,10 @@ private:
         return ::std::min(size_t(max_capacity), ::std::max(inplace_capacity(), advised));
       }
 
-      constexpr bool is_inplace(const void *ptr) const noexcept {
-        /* `<=`: an empty payload may sit at the very end of the inplace storage */
-        return ptr != nullptr && size_t(static_cast<const byte *>(ptr) - inplace_.buffer_) <= inplace_capacity();
+      MDBX_CXX20_CONSTEXPR bool is_inplace(const void *ptr) const noexcept {
+        /* the closed range includes the `lastbyte_` member itself: an empty
+         * payload may sit at the very end of the inplace storage */
+        return is_pointer_within_inclusive(static_cast<const byte *>(ptr), inplace_.buffer_, &inplace_.lastbyte_);
       }
 
       constexpr const byte *address() const noexcept {
@@ -2717,7 +2899,7 @@ private:
 #pragma warning(pop)
 #endif /* _MSC_VER */
 
-    constexpr bool is_inplace(const void *ptr) const noexcept { return bin_.is_inplace(ptr); }
+    MDBX_CXX20_CONSTEXPR bool is_inplace(const void *ptr) const noexcept { return bin_.is_inplace(ptr); }
 
     MDBX_CXX20_CONSTEXPR void release() noexcept {
       if (bin_.is_allocated()) {
@@ -2913,11 +3095,20 @@ private:
   };
 
   MDBX_CXX14_CONSTEXPR void fixup_imported_inplace(const typename silo::bin &src) noexcept {
-    auto ptr = inherited::byte_ptr();
+    const auto ptr = inherited::const_byte_ptr();
     if (src.is_inplace(ptr)) {
       MDBX_CONSTEXPR_ASSERT(silo_.bin_.is_inplace());
-      intptr_t offset = &silo_.bin_.inplace_.buffer_[0] - &src.inplace_.buffer_[0];
-      iov_base = ptr + offset;
+      /* The two bins' inplace storages are unrelated objects, so the offset
+       * is computed via addr_diff() within the source's storage array and
+       * applied to the destination's one, see the lemma
+       * cxx-api-address-arithmetic-domain of `docs/engineering/cxx-api.md`.
+       * The boundary offset (an empty payload at the storage end) is the
+       * one-past pointer of the source's storage array, so the difference
+       * stays same-array; no constant evaluation carves a non-zero headroom
+       * (the carving runs through the non-constexpr insulate() and
+       * clear_and_reserve()), and the run-time leg is exact. */
+      const auto offset_within = addr_diff(ptr, src.inplace_.buffer_);
+      iov_base = silo_.bin_.inplace_.buffer_ + offset_within;
       MDBX_CONSTEXPR_ASSERT(is_freestanding());
     }
   }
@@ -2985,10 +3176,17 @@ public:
   /// \returns `true` if the buffer owns its data.
   MDBX_NOTHROW_PURE_FUNCTION MDBX_CXX20_CONSTEXPR bool is_freestanding() const noexcept {
     static_assert(size_t(-intptr_t(max_length)) > max_length, "WTF?");
-    const auto begin_ptr = inherited::byte_ptr();
-    if (MDBX_UNLIKELY(begin_ptr == nullptr))
-      return false;
-    return size_t(begin_ptr - silo_begin()) <= silo_.capacity();
+    /* For a referencing buffer the former form `size_t(begin_ptr - silo_begin())`
+     * subtracted pointers to unrelated objects (UB), but the predicate must
+     * evaluate the check for both outcomes. The helper computes the difference
+     * on the converted addresses at run time and compares honestly at the
+     * compile time; the closed range includes the endpoint, so a referencing
+     * buffer parked immediately after the storage is accepted, as by the old
+     * inclusive `<=` form. A null `begin_ptr` needs no guard: the zero up-end
+     * wraps the modular difference to a huge value and yields false, exactly
+     * what the dropped early-return did. */
+    const byte *const begin_ptr = inherited::byte_ptr();
+    return is_pointer_within_inclusive(begin_ptr, silo_begin(), silo_end());
   }
 
   /// \brief Checks whether data chunk stored in place within the buffer instance itself,
@@ -2996,7 +3194,7 @@ public:
   /// which also implies buffer is freestanding.
   /// \returns `true` if the data is stored inplace.
   MDBX_NOTHROW_PURE_FUNCTION MDBX_CXX20_CONSTEXPR bool is_inplace() const noexcept {
-    return inherited::data() != nullptr && silo_.is_inplace(inherited::data());
+    return silo_.is_inplace(inherited::data());
   }
 
   /// \brief Checks whether the buffer just refers to data located outside the buffer, rather than stores it.
@@ -3018,18 +3216,26 @@ public:
   /// \brief Returns the number of bytes available in the currently allocated storage in front of the data.
   /// \returns The headroom in bytes, zero for a referencing buffer.
   MDBX_NOTHROW_PURE_FUNCTION MDBX_CXX20_CONSTEXPR size_t headroom() const noexcept {
-    return is_freestanding() ? inherited::byte_ptr() - silo_begin() : 0;
+    return is_freestanding() ? size_t(addr_diff(inherited::byte_ptr(), silo_begin())) : 0;
   }
 
   /// \brief Returns the number of bytes that available in currently allocated storage after the data.
   /// \returns The tailroom in bytes, zero for a referencing buffer.
   MDBX_NOTHROW_PURE_FUNCTION MDBX_CXX20_CONSTEXPR size_t tailroom() const noexcept {
-    return is_freestanding() ? silo_end() - inherited::end_byte_ptr() : 0;
+    return is_freestanding() ? size_t(addr_diff(silo_end(), inherited::end_byte_ptr())) : 0;
   }
 
   /// \brief Returns casted to const pointer to byte an address of data.
   /// \returns The read-only pointer to the first byte.
+  MDBX_CXX11_CONSTEXPR const byte *const_byte_ptr() const noexcept { return inherited::const_byte_ptr(); }
+
+  /// \brief Returns casted to const pointer to byte an address of data.
+  /// \returns The read-only pointer to the first byte.
   MDBX_CXX11_CONSTEXPR const byte *byte_ptr() const noexcept { return inherited::byte_ptr(); }
+
+  /// \brief Returns casted to const pointer to byte an end of data.
+  /// \returns The read-only pointer just after the last byte.
+  MDBX_CXX11_CONSTEXPR const byte *const_end_byte_ptr() const noexcept { return inherited::const_end_byte_ptr(); }
 
   /// \brief Returns casted to const pointer to byte an end of data.
   /// \returns The read-only pointer just after the last byte.
@@ -3053,7 +3259,15 @@ public:
 
   /// \brief Returns casted to const pointer to char an address of data.
   /// \returns The read-only pointer to the first byte.
+  MDBX_CXX11_CONSTEXPR const char *const_char_ptr() const noexcept { return inherited::const_char_ptr(); }
+
+  /// \brief Returns casted to const pointer to char an address of data.
+  /// \returns The read-only pointer to the first byte.
   MDBX_CXX11_CONSTEXPR const char *char_ptr() const noexcept { return inherited::char_ptr(); }
+
+  /// \brief Returns casted to const pointer to char an end of data.
+  /// \returns The read-only pointer just after the last byte.
+  MDBX_CXX11_CONSTEXPR const char *const_end_char_ptr() const noexcept { return inherited::const_end_char_ptr(); }
 
   /// \brief Returns casted to const pointer to char an end of data.
   /// \returns The read-only pointer just after the last byte.
@@ -3085,11 +3299,11 @@ public:
 
   /// \brief Return a const pointer to the beginning of the referenced data.
   /// \returns The read-only pointer to the data.
-  MDBX_CXX11_CONSTEXPR const void *const_data() const noexcept { return inherited::data(); }
+  MDBX_CXX11_CONSTEXPR const void *const_data() const noexcept { return inherited::const_data(); }
 
   /// \brief Return a const pointer to the end of the referenced data.
   /// \returns The read-only pointer just after the last byte.
-  MDBX_CXX11_CONSTEXPR const void *const_end() const noexcept { return inherited::end(); }
+  MDBX_CXX11_CONSTEXPR const void *const_end() const noexcept { return inherited::const_end(); }
 
   /// \brief Return a pointer to the beginning of the referenced data.
   /// \returns The mutable pointer to the data.
@@ -3196,6 +3410,9 @@ public:
 
   /// \brief Constructs a buffer storing a copy of the given slice; empty or null
   /// slices are referenced instead of copied.
+  /// \note The empty-or-null rule applies to slice sources only: the copy
+  /// constructor and the buffer/range/string-source constructors always store
+  /// their content, even for an empty or null source.
   /// \param src    The source slice.
   /// \param alloc  The allocator for the buffer storage.
   MDBX_CXX20_CONSTEXPR
@@ -3203,10 +3420,16 @@ public:
       : buffer(src, src.empty() || src.is_null(), alloc) {}
 
   /// \brief Copy constructor.
+  /// \details The copy always detaches from the source's storage: an empty or
+  /// null source yields a freestanding empty buffer, never a reference into
+  /// the source's storage. The one exception is the deliberately invalid
+  /// state (\ref slice::invalid()), which keeps flowing by reference, without
+  /// copying or checks.
   /// \param src  The source buffer.
   MDBX_CXX20_CONSTEXPR
   explicit buffer(const buffer &src)
-      : buffer(src, allocator_traits::select_on_container_copy_construction(src.get_allocator())) {}
+      : buffer(src, /* the invalid marker must keep flowing by reference, see slice::invalid() */
+               !src.is_valid(), allocator_traits::select_on_container_copy_construction(src.get_allocator())) {}
 
   /// \brief Constructs a buffer storing a copy of the given memory range.
   /// \param ptr    The address of the source data.
@@ -3214,7 +3437,7 @@ public:
   /// \param alloc  The allocator for the buffer storage.
   MDBX_CXX20_CONSTEXPR
   buffer(const void *ptr, size_t bytes, const allocator_type &alloc = allocator_type())
-      : buffer(inherited(ptr, bytes), alloc) {}
+      : buffer(inherited(ptr, bytes), false, alloc) {}
 
   /// \brief Copies `bytes` from `ptr`; keeps an integer length away from `buffer(const char *, bool)`.
   /// \param ptr  The address of the source data.
@@ -3233,7 +3456,7 @@ public:
   template <typename INT, typename ::std::enable_if<::std::is_integral<INT>::value && !::std::is_same<INT, bool>::value,
                                                     int>::type = 0>
   MDBX_CXX20_CONSTEXPR buffer(::std::nullptr_t, INT bytes, const allocator_type &alloc = allocator_type())
-      : buffer(static_cast<const void *>(nullptr), check_nullptr_length(size_t(bytes)), alloc) {}
+      : buffer(static_cast<const void *>(nullptr), check_nullptr_length(bytes), alloc) {}
 
   /// \brief Null pointer with an explicit `make_reference` flag.
   /// \note Exists to keep `buffer(nullptr, N, false)` unambiguous on the
@@ -3245,7 +3468,7 @@ public:
   template <typename INT, typename ::std::enable_if<::std::is_integral<INT>::value && !::std::is_same<INT, bool>::value,
                                                     int>::type = 0>
   MDBX_CXX20_CONSTEXPR buffer(::std::nullptr_t, INT bytes, bool make_reference)
-      : buffer(static_cast<const void *>(nullptr), check_nullptr_length(size_t(bytes)), make_reference) {}
+      : buffer(static_cast<const void *>(nullptr), check_nullptr_length(bytes), make_reference) {}
 
   /// \brief Creates a buffer that stores a copy of the string's content.
   /// The source string may be a temporary: the bytes are copied immediately,
@@ -3273,7 +3496,7 @@ public:
   /// \param c_str  The source null-terminated string.
   /// \param alloc  The allocator for the buffer storage.
   MDBX_CXX20_CONSTEXPR
-  buffer(const char *c_str, const allocator_type &alloc = allocator_type()) : buffer(inherited(c_str), alloc) {}
+  buffer(const char *c_str, const allocator_type &alloc = allocator_type()) : buffer(inherited(c_str), false, alloc) {}
 
 #if defined(DOXYGEN) || (defined(__cpp_lib_string_view) && __cpp_lib_string_view >= 201606L)
   /// \brief Constructs a buffer storing a copy of a string view.
@@ -3282,7 +3505,7 @@ public:
   template <class CHAR, class T>
   MDBX_CXX20_CONSTEXPR buffer(const ::std::basic_string_view<CHAR, T> &view,
                               const allocator_type &alloc = allocator_type())
-      : buffer(inherited(view), alloc) {}
+      : buffer(inherited(view), false, alloc) {}
 #endif /* __cpp_lib_string_view >= 201606L */
 
   /// \brief Constructs an empty buffer with the given headroom and tailroom.
@@ -3649,12 +3872,17 @@ public:
     if (MDBX_LIKELY(this != &src))
       MDBX_CXX20_LIKELY {
         const auto kind = src.content_modality();
-        if (MDBX_UNLIKELY(kind == modality::reference && src.const_data() &&
-                          size_t(static_cast<const byte *>(src.const_data()) - silo_begin()) < silo_.capacity())) {
+        /* the aliased-check is computed in the address-integer domain: the raw
+         * difference of the possibly-unrelated pointers is UB, and the
+         * capacity of a referencing `*this` does not bound its content, so
+         * the comparison stays a wrapped-integer one, see the lemma
+         * cxx-api-address-arithmetic-domain of `docs/engineering/cxx-api.md` */
+        if (MDBX_UNLIKELY(kind == modality::reference && src.const_byte_ptr() &&
+                          addr_diff(src.const_byte_ptr(), silo_begin()) < silo_.capacity())) {
           /* `src` refers into this buffer's own storage, which the move below would release first,
            * so just move the bytes to the start of the storage without any (re)allocation */
-          MDBX_INLINE_API_ASSERT(static_cast<const byte *>(src.const_data()) + src.length() <= silo_end());
-          iov_base = ::std::memmove(silo_.data(), src.const_data(), src.length());
+          MDBX_INLINE_API_ASSERT(src.const_byte_ptr() + src.length() <= silo_end());
+          iov_base = ::std::memmove(silo_.data(), src.const_byte_ptr(), src.length());
           iov_len = src.length();
           src.invalidate();
           return *this;
@@ -3705,7 +3933,7 @@ public:
   template <typename INT, typename ::std::enable_if<::std::is_integral<INT>::value && !::std::is_same<INT, bool>::value,
                                                     int>::type = 0>
   buffer &assign(::std::nullptr_t, INT bytes, bool make_reference = false) {
-    return assign(static_cast<const void *>(nullptr), check_nullptr_length(size_t(bytes)), make_reference);
+    return assign(static_cast<const void *>(nullptr), check_nullptr_length(bytes), make_reference);
   }
 
   /// \brief Assigns the buffer from a slice, either copying or referencing it.
@@ -3863,22 +4091,32 @@ public:
   }
 
   /// \brief Appends a memory range to the end of the buffer.
+  /// \note A null `src` with a non-zero `bytes` is rejected with \ref bad_value_size.
   /// \param src    The address of the data to append.
   /// \param bytes  The number of bytes to append.
   /// \returns A reference to this instance.
   buffer &append(const void *src, size_t bytes) {
     if (MDBX_LIKELY(bytes))
       MDBX_CXX20_LIKELY {
-        const auto begin_ptr = inherited::byte_ptr();
+        /* memmove() below would read from address zero, so a null source is
+         * rejected up front: the length is non-zero here, the check always
+         * throws, the same contract as the nullptr-source constructors
+         * and assign(). */
+        if (MDBX_UNLIKELY(src == nullptr))
+          MDBX_CXX20_UNLIKELY check_nullptr_length(bytes);
+        const auto begin_ptr = inherited::const_byte_ptr();
         const auto src_ptr = static_cast<const byte *>(src);
         /* In case `src` refers into the own storage, save its relative offset
-         * since the storage may be relocated by the reserve below. */
-        const bool aliased = src_ptr >= begin_ptr && src_ptr < inherited::end_byte_ptr() &&
-                             bytes <= size_t(inherited::end_byte_ptr() - src_ptr);
-        const size_t src_offset = aliased ? size_t(src_ptr - begin_ptr) : 0;
+         * since the storage may be relocated by the reserve below. The checks
+         * are computed in the address-integer domain: the raw difference and
+         * ordering of the possibly-unrelated pointers is UB, see the lemma
+         * cxx-api-address-arithmetic-domain of `docs/engineering/cxx-api.md`. */
+        const bool aliased = is_pointer_within(src_ptr, begin_ptr, inherited::const_end_byte_ptr()) &&
+                             bytes <= addr_diff(inherited::const_end_byte_ptr(), src_ptr);
+        const auto src_offset = aliased ? addr_diff(src_ptr, begin_ptr) : 0;
         if (MDBX_UNLIKELY(tailroom() < check_length(bytes)))
           MDBX_CXX20_UNLIKELY {
-            if (MDBX_UNLIKELY(!aliased && size_t(src_ptr - silo_begin()) < silo_.capacity())) {
+            if (MDBX_UNLIKELY(!aliased && addr_diff(src_ptr, silo_begin()) < silo_.capacity())) {
               /* `src` is in the own storage, but not wholly in the content, which alone the reserve preserves */
               const buffer chunk(src, bytes, get_allocator());
               return append(chunk.data(), chunk.size());
@@ -3908,22 +4146,32 @@ public:
   buffer &append(const struct slice &chunk) { return append(chunk.data(), chunk.size()); }
 
   /// \brief Prepends a memory range to the beginning of the buffer (into the headroom).
+  /// \note A null `src` with a non-zero `bytes` is rejected with \ref bad_value_size.
   /// \param src    The address of the data to prepend.
   /// \param bytes  The number of bytes to prepend.
   /// \returns A reference to this instance.
   buffer &add_header(const void *src, size_t bytes) {
     if (MDBX_LIKELY(bytes))
       MDBX_CXX20_LIKELY {
-        const auto begin_ptr = inherited::byte_ptr();
+        /* memmove() below would read from address zero, so a null source is
+         * rejected up front: the length is non-zero here, the check always
+         * throws, the same contract as the nullptr-source constructors
+         * and assign(). */
+        if (MDBX_UNLIKELY(src == nullptr))
+          MDBX_CXX20_UNLIKELY check_nullptr_length(bytes);
+        const auto begin_ptr = inherited::const_byte_ptr();
         const auto src_ptr = static_cast<const byte *>(src);
         /* In case `src` refers into the own storage, save its relative offset
-         * since the storage may be relocated by the reserve below. */
-        const bool aliased = src_ptr >= begin_ptr && src_ptr < inherited::end_byte_ptr() &&
-                             bytes <= size_t(inherited::end_byte_ptr() - src_ptr);
-        const size_t src_offset = aliased ? size_t(src_ptr - begin_ptr) : 0;
+         * since the storage may be relocated by the reserve below. The checks
+         * are computed in the address-integer domain: the raw difference and
+         * ordering of the possibly-unrelated pointers is UB, see the lemma
+         * cxx-api-address-arithmetic-domain of `docs/engineering/cxx-api.md`. */
+        const bool aliased = is_pointer_within(src_ptr, begin_ptr, inherited::const_end_byte_ptr()) &&
+                             bytes <= addr_diff(inherited::const_end_byte_ptr(), src_ptr);
+        const auto src_offset = aliased ? addr_diff(src_ptr, begin_ptr) : 0;
         if (MDBX_UNLIKELY(headroom() < check_length(bytes)))
           MDBX_CXX20_UNLIKELY {
-            if (MDBX_UNLIKELY(!aliased && size_t(src_ptr - silo_begin()) < silo_.capacity())) {
+            if (MDBX_UNLIKELY(!aliased && addr_diff(src_ptr, silo_begin()) < silo_.capacity())) {
               /* `src` is in the own storage, but not wholly in the content, which alone the reserve preserves */
               const buffer chunk(src, bytes, get_allocator());
               return add_header(chunk.data(), chunk.size());
@@ -4307,11 +4555,17 @@ template <typename ALLOCATOR, typename CAPACITY_POLICY> struct buffer_pair_spec 
       : key(alloc), value(alloc) {}
 
   /// \brief Constructs the pair from the given key and value buffers.
+  /// \details The buffers are copied: the members never refer to the sources'
+  /// storage, even for empty or null sources. The deliberately invalid state
+  /// (\ref slice::invalid()) is the one exception: it keeps flowing by
+  /// reference, without copying or checks.
   /// \param key    The key buffer.
   /// \param value  The value buffer.
   /// \param alloc  The allocator for both buffers.
   buffer_pair_spec(const buffer_type &key, const buffer_type &value, const allocator_type &alloc = allocator_type())
-      : key(key, alloc), value(value, alloc) {}
+      : key(key, /* the invalid marker must keep flowing by reference, see slice::invalid() */
+            !key.is_valid(), alloc),
+        value(value, !value.is_valid(), alloc) {}
   /// \brief Constructs the pair from the given key and value buffers.
   /// \param key             The key buffer.
   /// \param value           The value buffer.
@@ -4334,11 +4588,17 @@ template <typename ALLOCATOR, typename CAPACITY_POLICY> struct buffer_pair_spec 
       : buffer_pair_spec(pair.first, pair.second, make_reference, alloc) {}
 
   /// \brief Constructs the pair from the given key and value slices.
+  /// \details The content is copied into the members: they never refer to the
+  /// sources' storage, even for empty or null slices. The deliberately
+  /// invalid state (\ref slice::invalid()) is the one exception: it keeps
+  /// flowing by reference, without copying or checks.
   /// \param key    The key slice.
   /// \param value  The value slice.
   /// \param alloc  The allocator for both buffers.
   buffer_pair_spec(const slice &key, const slice &value, const allocator_type &alloc = allocator_type())
-      : key(key, alloc), value(value, alloc) {}
+      : key(key, /* the invalid marker must keep flowing by reference, see slice::invalid() */
+            !key.is_valid(), alloc),
+        value(value, !value.is_valid(), alloc) {}
   /// \brief Constructs the pair from the given key and value slices.
   /// \param key             The key slice.
   /// \param value           The value slice.
@@ -4477,11 +4737,17 @@ class cache_entry : public MDBX_cache_entry_t {
 public:
   /// \brief Constructs the entry and initializes it to the "no cached info" state.
   cache_entry() noexcept { reset(); }
-  /// \brief Copy constructor.
-  cache_entry(const cache_entry &) noexcept = default;
+  /// \brief Copy constructor: the base structure carries atomic fields, so
+  /// the copy goes through the object representation, not the defaulted one.
+  /// \param other  The source entry to be copied.
+  cache_entry(const cache_entry &other) noexcept { *this = other; }
   /// \brief Copy assignment operator.
+  /// \param other  The source entry to be copied.
   /// \returns A reference to this instance.
-  cache_entry &operator=(const cache_entry &) noexcept = default;
+  cache_entry &operator=(const cache_entry &other) noexcept {
+    mdbx::memcpy(this, &other, sizeof(*this));
+    return *this;
+  }
   /// \brief Move constructor: copies the source entry and resets it.
   /// \param other  The source entry to be moved from.
   cache_entry(cache_entry &&other) noexcept {
@@ -4498,11 +4764,15 @@ public:
   MDBX_CXX14_CONSTEXPR operator bool() const noexcept { return last_confirmed_txnid != 0; }
   /// \brief Returns `true` if the entry caches the "key not found" state.
   /// \returns `true` if the entry caches the "not found" state.
-  MDBX_CXX14_CONSTEXPR bool notfound() const noexcept { return offset == 0; }
+  /* Deliberately not constexpr: it reads the volatile view of the atomic
+   * field, and a volatile lvalue-to-rvalue conversion is not a part of any
+   * constant expression (the C++20 builds reject such a constexpr function).
+   * No user needs a cache_entry in a constant expression. */
+  bool notfound() const noexcept { return offset.weak == 0; }
   /// \brief Returns the transaction/MVCC-snapshot ID of the internal
   /// structure that holds the cached data.
   /// \returns The transaction ID of the internal structure.
-  MDBX_CXX14_CONSTEXPR uint64_t transaction_id() const noexcept { return trunk_txnid; }
+  uint64_t transaction_id() const noexcept { return trunk_txnid.weak; }
   /// \brief Returns the recent transaction/MVCC-snapshot ID wherein the
   /// entry was checked and confirmed.
   /// \returns The transaction ID of the last confirmation.
@@ -4510,20 +4780,27 @@ public:
 
   /// \brief Constructs the entry as a copy of the given C API structure.
   /// \param ce  The source \ref MDBX_cache_entry_t instance.
-  MDBX_CXX20_CONSTEXPR cache_entry(const MDBX_cache_entry_t &ce) noexcept { mdbx::memcpy(this, &ce, sizeof(*this)); }
+  /* The copy goes through mdbx::memcpy() since the base structure carries the
+   * atomic (non-copyable) union fields. Deliberately not constexpr: the
+   * object-representation copy is not computable in the constant evaluation
+   * (MSVC rejects such a constexpr function by C3615), and no user needs
+   * a cache_entry in a constant expression. */
+  cache_entry(const MDBX_cache_entry_t &ce) noexcept { mdbx::memcpy(this, &ce, sizeof(*this)); }
   /// \brief Assigns the given C API structure to this entry.
   /// \param ce  The source \ref MDBX_cache_entry_t instance.
   /// \returns A reference to this instance.
-  MDBX_CXX20_CONSTEXPR cache_entry &operator=(const MDBX_cache_entry_t &ce) noexcept {
+  cache_entry &operator=(const MDBX_cache_entry_t &ce) noexcept {
     mdbx::memcpy(this, &ce, sizeof(*this));
     return *this;
   };
 
-  friend MDBX_CXX14_CONSTEXPR bool operator==(const cache_entry &a, const cache_entry &b) noexcept {
-    return a.trunk_txnid == b.trunk_txnid && a.last_confirmed_txnid == b.last_confirmed_txnid && a.offset == b.offset &&
-           a.length == b.length;
+  /* Deliberately not constexpr: the comparison reads the volatile views of
+   * the atomic fields, which is not a part of any constant expression. */
+  friend bool operator==(const cache_entry &a, const cache_entry &b) noexcept {
+    return a.trunk_txnid.weak == b.trunk_txnid.weak && a.last_confirmed_txnid == b.last_confirmed_txnid &&
+           a.offset.weak == b.offset.weak && a.length.weak == b.length.weak;
   }
-  friend MDBX_CXX14_CONSTEXPR bool operator!=(const cache_entry &a, const cache_entry &b) noexcept { return !(a == b); }
+  friend bool operator!=(const cache_entry &a, const cache_entry &b) noexcept { return !(a == b); }
 };
 
 //------------------------------------------------------------------------------
@@ -5515,6 +5792,8 @@ public:
   /// \param force_dynamic_size  Force the dynamic size (grow/shrink) of the copy.
   /// \returns A reference to this environment instance.
   /// \throws mdbx::error on failure.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
 #ifdef MDBX_STD_FILESYSTEM_PATH
   env &copy(const MDBX_STD_FILESYSTEM_PATH &destination, bool compactify, bool force_dynamic_size = false);
 #endif /* MDBX_STD_FILESYSTEM_PATH */
@@ -5524,12 +5803,16 @@ public:
   /// \param compactify          Omit free space from the copy and renumber all pages sequentially.
   /// \param force_dynamic_size  Force the dynamic size (grow/shrink) of the copy.
   /// \returns A reference to this environment instance.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   env &copy(const ::std::wstring &destination, bool compactify, bool force_dynamic_size = false);
   /// \brief Make a copy (backup) of an existing environment to the specified path.
   /// \param destination         The path to the copy to be made.
   /// \param compactify          Omit free space from the copy and renumber all pages sequentially.
   /// \param force_dynamic_size  Force the dynamic size (grow/shrink) of the copy.
   /// \returns A reference to this environment instance.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   env &copy(const wchar_t *destination, bool compactify, bool force_dynamic_size = false);
 #endif /* Windows */
   /// \brief Make a copy (backup) of an existing environment to the specified path.
@@ -5537,12 +5820,16 @@ public:
   /// \param compactify          Omit free space from the copy and renumber all pages sequentially.
   /// \param force_dynamic_size  Force the dynamic size (grow/shrink) of the copy.
   /// \returns A reference to this environment instance.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   env &copy(const ::std::string &destination, bool compactify, bool force_dynamic_size = false);
   /// \brief Make a copy (backup) of an existing environment to the specified path.
   /// \param destination         The path to the copy to be made.
   /// \param compactify          Omit free space from the copy and renumber all pages sequentially.
   /// \param force_dynamic_size  Force the dynamic size (grow/shrink) of the copy.
   /// \returns A reference to this environment instance.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   env &copy(const char *destination, bool compactify, bool force_dynamic_size = false);
 
   /// \brief Copy an environment to the specified file descriptor.
@@ -5550,9 +5837,14 @@ public:
   /// \param compactify  The `compactify` argument.
   /// \param force_dynamic_size  The `force_dynamic_size` argument.
   /// \returns The environment instance.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   env &copy(filehandle fd, bool compactify, bool force_dynamic_size = false);
 
   /// \brief Deletion modes for \ref remove().
+  /// \note An environment opened in the calling process keeps the database in
+  ///   use the same way as one of another process; the answers of the modes to
+  ///   it are stated by \ref mdbx_env_delete().
   enum remove_mode {
     /// \brief Just delete the environment's files and directory if any.
     /// \note On POSIX systems, processes already working with the database will
@@ -5562,7 +5854,8 @@ public:
     /// memory mapped.
     just_remove = MDBX_ENV_JUST_DELETE,
     /// \brief Make sure that the environment is not being used by other
-    /// processes, or return an error otherwise.
+    /// processes or by an environment of the calling process, or return an
+    /// error otherwise.
     ensure_unused = MDBX_ENV_ENSURE_UNUSED,
     /// \brief Wait until other processes closes the environment before deletion.
     wait_for_unused = MDBX_ENV_WAIT_FOR_UNUSED
@@ -5642,6 +5935,8 @@ public:
 
   /// \brief Returns snapshot statistics about the MDBX environment.
   /// \returns The \ref stat snapshot of the environment.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   inline stat get_stat() const;
 
   /// \brief Returns pagesize of this MDBX environment.
@@ -5734,6 +6029,8 @@ public:
   /// \see extra_runtime_option::sync_bytes
   /// \param bytes  The number of bytes of the source data.
   /// \returns The environment instance.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   inline env &set_sync_threshold(size_t bytes);
 
   /// \brief Gets threshold used to force flush the data buffers to disk, for
@@ -5766,6 +6063,8 @@ public:
   /// \see extra_runtime_option::sync_period
   /// \param period  The period in seconds.
   /// \returns The environment instance.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   inline env &set_sync_period(const duration &period);
 
   /// \brief Gets relative period since the last unsteady commit that used to
@@ -5782,6 +6081,8 @@ public:
   /// \param seconds_16dot16  The period in 1/65536 of second when a
   /// synchronous flush would be made since the last unsteady commit.
   /// \returns A reference to this environment instance.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   inline env &set_sync_period__seconds_16dot16(unsigned seconds_16dot16);
 
   /// \brief Gets the flush period in 1/65536 of second units.
@@ -5794,6 +6095,8 @@ public:
   /// \param seconds  The period in second when a synchronous flush would
   /// be made since the last unsteady commit.
   /// \returns A reference to this environment instance.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   inline env &set_sync_period__seconds_double(double seconds);
 
   /// \brief Gets the flush period in seconds.
@@ -5861,6 +6164,8 @@ public:
   /// \param option  The `option` argument.
   /// \param value  The value.
   /// \returns The environment instance.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   inline env &set_extra_option(extra_runtime_option option, uint64_t value);
 
   /// \copybrief mdbx_env_get_option()
@@ -5872,6 +6177,8 @@ public:
   /// \param flags  The flags.
   /// \param on_off  The `on_off` argument.
   /// \returns The environment instance.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   inline env &alter_flags(MDBX_env_flags_t flags, bool on_off);
 
   /// \brief Set all size-related parameters of environment.
@@ -5879,11 +6186,15 @@ public:
   /// the current file size or a late call after the environment was opened).
   /// \param size  The new length of the data.
   /// \returns The environment instance.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   inline env &set_geometry(const geometry &size);
 
   /// \brief Flush the environment data buffers.
   /// \return `True` if sync done or no data to sync; `false` if the
   /// environment is busy by another thread and `nonblock=true` is used.
+  /// With `nonblock=false` the call can fail under the
+  /// \ref MDBX_LOCKING_FUTEX locking in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   /// \param force  Force the operation even when it is not required.
   /// \param nonblock  Don't wait if a write transaction is running by another thread.
   inline bool sync_to_disk(bool force = true, bool nonblock = false);
@@ -5891,6 +6202,8 @@ public:
   /// \brief Performs non-blocking polling of sync-to-disk thresholds.
   /// \return `True` if sync done or no data to sync; `false` if the
   /// environment is busy by another thread.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking a pause is possible
+  /// (see \ref MDBX_TXN_TRY).
   bool poll_sync_to_disk() { return sync_to_disk(false, true); }
 
   /// \brief Close a key-value map (aka table) handle. Normally
@@ -5961,11 +6274,15 @@ public:
   /// \brief Checks for stale readers in the lock table and
   /// return number of cleared slots.
   /// \returns The number of cleared stale reader slots.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   inline unsigned check_readers();
 
   /// \brief Registers the current thread as a reader for the environment,
   /// i.e. assigns a reader slot.
   /// \returns `false` if the thread was already registered.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   inline bool thread_register();
   /// \brief Unregisters the current thread, i.e. releases its reader slot.
   /// \returns `false` if the thread was not registered.
@@ -5985,6 +6302,8 @@ public:
 
   /// \brief Restores the environment after `fork()`, dropping all read-write
   /// locks and reader slots of the parent process.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
 #if !defined(_WIN32) && !defined(_WIN64) || defined(DOXYGEN)
   inline void resurrect_after_fork();
 #endif /* !Windows */
@@ -6021,6 +6340,8 @@ public:
   /// \returns The reference to the `ctx` for chaining.
   /// \throws mdbx::error on failure.
   /// \see ::mdbx_env_chk()
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   MDBX_NODISCARD inline MDBX_chk_context_t &chk(MDBX_chk_context_t &ctx, const MDBX_chk_callbacks_t *cb = nullptr,
                                                 MDBX_chk_flags_t flags = MDBX_CHK_DEFAULTS,
                                                 MDBX_chk_severity_t verbosity = MDBX_chk_info,
@@ -6057,11 +6378,15 @@ public:
   /// \brief Starts read (read-only) transaction.
   /// \returns The started managed read transaction.
   /// \throws mdbx::error on failure.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   inline txn_managed start_read() const;
 
   /// \brief Creates but not start read transaction.
   /// \returns The created (not started) managed read transaction.
   /// \throws mdbx::error on failure.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   inline txn_managed prepare_read() const;
 
   /// \brief Starts write (read-write) transaction.
@@ -6072,12 +6397,16 @@ public:
   /// \brief Starts write (read-write) transaction.
   /// \param dont_wait  Don't wait if the resource is locked by another thread.
   /// \returns The managed transaction instance.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   inline txn_managed start_write(bool dont_wait = false);
 
   /// \brief Tries to start write (read-write) transaction without blocking.
   /// \returns The started managed write transaction.
   /// \throws mdbx::error on failure, including \ref MDBX_BUSY when the write
   /// lock is held by another thread.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking a pause is possible
+  /// (see \ref MDBX_TXN_TRY).
   inline txn_managed try_start_write();
 
   /// \brief Acquires write-transaction lock.
@@ -6088,6 +6417,9 @@ public:
   ///
   /// \param [in] dont_wait  If true, does not block and returns `false`
   /// immediately when the lock is held by another thread or process.
+  /// With the \ref MDBX_LOCKING_FUTEX locking a pause is possible
+  /// (see \ref MDBX_TXN_TRY). With `dont_wait=false` the call can fail under
+  /// the same locking in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   /// \returns `True` if the lock was acquired, `false` otherwise.
   /// \see txn_unlock() \see ::mdbx_txn_lock()
   inline bool txn_lock(bool dont_wait = false);
@@ -6145,6 +6477,8 @@ public:
   ///
   /// \throws mdbx::error on failure (other than stopping reasons above).
   /// \see ::mdbx_env_defrag()
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   template <typename VISITOR>
   inline defrag_result defrag(VISITOR &visitor, size_t defrag_atleast = 0, size_t time_atleast_dot16 = 0,
                               size_t defrag_enough = 0, size_t time_limit_dot16 = 0, intptr_t acceptable_backlash = -1,
@@ -6171,6 +6505,8 @@ public:
   /// \returns The final \ref defrag_result.
   /// \throws mdbx::error on failure (other than stopping reasons above).
   /// \see ::mdbx_env_defrag()
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   inline defrag_result defrag(size_t defrag_atleast = 0, size_t time_atleast_dot16 = 0, size_t defrag_enough = 0,
                               size_t time_limit_dot16 = 0, intptr_t acceptable_backlash = -1,
                               intptr_t preferred_batch = 0);
@@ -6200,6 +6536,8 @@ public:
   /// \param accede    Open with the parameters the database was created with,
   ///                    instead of failing on a mismatch.
   /// \throws mdbx::error on failure.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
 #ifdef MDBX_STD_FILESYSTEM_PATH
   env_managed(const MDBX_STD_FILESYSTEM_PATH &pathname, const operate_parameters &params, bool accede = true);
 #endif /* MDBX_STD_FILESYSTEM_PATH */
@@ -6209,12 +6547,16 @@ public:
   /// \param params    The operate parameters, see \ref operate_parameters.
   /// \param accede    Open with the parameters the database was created with.
   /// \throws mdbx::error on failure.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   env_managed(const ::std::wstring &pathname, const operate_parameters &params, bool accede = true);
   /// \brief Open existing database (the \ref operate_parameters overload for a wide-string path).
   /// \param pathname  The path to the database.
   /// \param params    The operate parameters, see \ref operate_parameters.
   /// \param accede    Open with the parameters the database was created with.
   /// \throws mdbx::error on failure.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   explicit env_managed(const wchar_t *pathname, const operate_parameters &params, bool accede = true);
 #endif /* Windows */
   /// \brief Open existing database (the \ref operate_parameters overload for a narrow-string path).
@@ -6222,12 +6564,16 @@ public:
   /// \param params    The operate parameters, see \ref operate_parameters.
   /// \param accede    Open with the parameters the database was created with.
   /// \throws mdbx::error on failure.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   env_managed(const ::std::string &pathname, const operate_parameters &params, bool accede = true);
   /// \brief Open existing database (the \ref operate_parameters overload for a C-string path).
   /// \param pathname  The path to the database.
   /// \param params    The operate parameters, see \ref operate_parameters.
   /// \param accede    Open with the parameters the database was created with.
   /// \throws mdbx::error on failure.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   explicit env_managed(const char *pathname, const operate_parameters &params, bool accede = true);
 
   /// \brief Additional parameters for creating a new database.
@@ -6273,6 +6619,8 @@ public:
   /// \param accede          Open with the parameters the database was created
   ///                          with, instead of failing on a mismatch.
   /// \throws mdbx::error on failure.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
 #ifdef MDBX_STD_FILESYSTEM_PATH
   env_managed(const MDBX_STD_FILESYSTEM_PATH &pathname, const create_parameters &create_params,
               const operate_parameters &operate_params, bool accede = true);
@@ -6284,6 +6632,8 @@ public:
   /// \param operate_params  The operate parameters, see \ref operate_parameters.
   /// \param accede          Open with the parameters the database was created with.
   /// \throws mdbx::error on failure.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   env_managed(const ::std::wstring &pathname, const create_parameters &create_params,
               const operate_parameters &operate_params, bool accede = true);
   /// \brief Create new or open existing database (wide-string path overload).
@@ -6292,6 +6642,8 @@ public:
   /// \param operate_params  The operate parameters, see \ref operate_parameters.
   /// \param accede          Open with the parameters the database was created with.
   /// \throws mdbx::error on failure.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   explicit env_managed(const wchar_t *pathname, const create_parameters &create_params,
                        const operate_parameters &operate_params, bool accede = true);
 #endif /* Windows */
@@ -6301,6 +6653,8 @@ public:
   /// \param operate_params  The operate parameters, see \ref operate_parameters.
   /// \param accede          Open with the parameters the database was created with.
   /// \throws mdbx::error on failure.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   env_managed(const ::std::string &pathname, const create_parameters &create_params,
               const operate_parameters &operate_params, bool accede = true);
   /// \brief Create new or open existing database (C-string path overload).
@@ -6309,6 +6663,8 @@ public:
   /// \param operate_params  The operate parameters, see \ref operate_parameters.
   /// \param accede          Open with the parameters the database was created with.
   /// \throws mdbx::error on failure.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   explicit env_managed(const char *pathname, const create_parameters &create_params,
                        const operate_parameters &operate_params, bool accede = true);
 
@@ -6619,6 +6975,8 @@ public:
   /// \brief Clone read transaction.
   /// \param context  The application context.
   /// \returns The managed transaction instance.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
   inline txn_managed clone(void *context = nullptr) const;
 
   /// \brief Renew given read transaction into clone.
@@ -7410,15 +7768,23 @@ public:
   }
 
   /// \brief Commits all the operations of a transaction into the database and then start read transaction.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY after the commit is performed (see \ref MDBX_LOCKING_FUTEX).
   void commit_embark_read();
   /// \brief Commits all the operations of a transaction into the database and then start read transaction.
   /// \param latency  The latency structure to fill.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY after the commit is performed (see \ref MDBX_LOCKING_FUTEX).
   void commit_embark_read(finalization_latency *latency);
   /// \brief Commits all the operations of a transaction into the database and then start read transaction.
   /// \param latency  The latency structure to fill.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY after the commit is performed (see \ref MDBX_LOCKING_FUTEX).
   void commit_embark_read(finalization_latency &latency) { return commit_embark_read(&latency); }
   /// \brief Commits all the operations of a transaction into the database and then start read transaction.
   /// \returns latency information of commit stages.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY after the commit is performed (see \ref MDBX_LOCKING_FUTEX).
   finalization_latency commit_embark_read_get_latency() {
     finalization_latency result;
     commit_embark_read(&result);
@@ -7426,8 +7792,14 @@ public:
   }
 
   /// \brief Starts a writing transaction to amending data in the MVCC-snapshot used by the read-only transaction.
-  /// \returns The `true` if writing transaction successfully started and `false` if read-only one still continue.
+  /// \returns The `true` if the writing transaction successfully started
+  /// and `false` if the read-only transaction still continues: a newer
+  /// committed snapshot, or \ref MDBX_BUSY with the `dont_wait` flag.
   /// \param dont_wait  Don't wait if the resource is locked by another thread.
+  /// \note With the \ref MDBX_LOCKING_FUTEX locking this blocking call can
+  /// fail with \ref MDBX_BUSY in the borderline situations of the flavor (see \ref MDBX_LOCKING_FUTEX).
+  /// \note Throws \ref MDBX_EACCESS for a read-only environment: an
+  /// amendment requires write access.
   bool amend(bool dont_wait = false);
 };
 
@@ -7610,8 +7982,9 @@ public:
   //       в том числе с explicit-конструктором из bool, чтобы защититься от неявной конвертации ключей поиска
   //       и других параметров в bool-throw_notfound.
 
-  /// \brief The result of a cursor move/seek operation: the found key-value
-  /// pair plus the success flag.
+  /// \brief The result of a cursor move/seek operation: the key-value pair plus the success flag; the pair is
+  ///        the found one, except for the operations that leave the key argument unchanged (listed by
+  ///        \ref mdbx_cursor_get()): there the key is the one passed to the operation.
   struct move_result : public pair_result {
     /// \brief Reads the current position of the given cursor.
     /// \param cursor         The cursor to read the position from.
@@ -7677,7 +8050,7 @@ protected:
   /* fake `const`, but for specific move/get operations */
   /// \brief The low-level positioning primitive.
   /// \param operation      The positioning operation.
-  /// \param key            The key argument (in/out).
+  /// \param key            The key argument (in/out) except for the operations listed by \ref mdbx_cursor_get().
   /// \param value          The value argument (in/out).
   /// \param throw_notfound Throw \ref mdbx::not_found instead of returning `false`.
   /// \returns `true` if the cursor was positioned successfully.
@@ -7793,7 +8166,7 @@ public:
   /// \brief Performs the given positioning operation.
   /// \param operation      The positioning operation.
   /// \param throw_notfound Throw \ref mdbx::not_found instead of returning an unsuccessful result.
-  /// \returns The \ref move_result with the found pair and the success flag.
+  /// \returns The \ref move_result with the pair and the success flag.
   move_result move(move_operation operation, bool throw_notfound) {
     return move_result(*this, operation, throw_notfound);
   }
@@ -7801,7 +8174,7 @@ public:
   /// \param operation      The positioning operation.
   /// \param key            The key to position at.
   /// \param throw_notfound Throw \ref mdbx::not_found instead of returning an unsuccessful result.
-  /// \returns The \ref move_result with the found pair and the success flag.
+  /// \returns The \ref move_result with the pair and the success flag.
   move_result move(move_operation operation, const slice &key, bool throw_notfound) {
     return move_result(*this, operation, key, slice::invalid(), throw_notfound);
   }
@@ -7810,16 +8183,18 @@ public:
   /// \param key            The key to position at.
   /// \param value          The value to position at (for dupsort tables).
   /// \param throw_notfound Throw \ref mdbx::not_found instead of returning an unsuccessful result.
-  /// \returns The \ref move_result with the found pair and the success flag.
+  /// \returns The \ref move_result with the pair and the success flag.
   move_result move(move_operation operation, const slice &key, const slice &value, bool throw_notfound) {
     return move_result(*this, operation, key, value, throw_notfound);
   }
   /// \brief Deleted: `throw_notfound` must be specified explicitly to avoid
   /// accidental boolean conversions.
   move_result move(move_operation operation, const slice &key, const slice &value) = delete;
-  /// \brief Performs the given positioning operation updating the key and value slices.
+  /// \brief Performs the given positioning operation, updating the value slice and, except for the operations
+  ///        listed by \ref mdbx_cursor_get(), the key slice.
   /// \param operation      The positioning operation.
-  /// \param key            The key slice to be updated with the found key.
+  /// \param key            The key slice to be updated with the found key, except for the operations listed
+  ///                       by \ref mdbx_cursor_get().
   /// \param value          The value slice to be updated with the found value.
   /// \param throw_notfound Throw \ref mdbx::not_found instead of returning `false`.
   /// \returns `true` if the cursor was positioned successfully.
@@ -8776,21 +9151,33 @@ inline slice &slice::operator=(::MDBX_val &&src) { return assign(::std::move(src
 
 MDBX_CXX11_CONSTEXPR const byte *slice::byte_ptr() const noexcept { return static_cast<const byte *>(iov_base); }
 
+MDBX_CXX11_CONSTEXPR const byte *slice::const_byte_ptr() const noexcept { return static_cast<const byte *>(iov_base); }
+
 MDBX_CXX11_CONSTEXPR const byte *slice::end_byte_ptr() const noexcept { return byte_ptr() + length(); }
+
+MDBX_CXX11_CONSTEXPR const byte *slice::const_end_byte_ptr() const noexcept { return const_byte_ptr() + length(); }
 
 MDBX_CXX11_CONSTEXPR byte *slice::byte_ptr() noexcept { return static_cast<byte *>(iov_base); }
 
 MDBX_CXX11_CONSTEXPR byte *slice::end_byte_ptr() noexcept { return byte_ptr() + length(); }
 
+MDBX_CXX11_CONSTEXPR const char *slice::const_char_ptr() const noexcept { return static_cast<const char *>(iov_base); }
+
 MDBX_CXX11_CONSTEXPR const char *slice::char_ptr() const noexcept { return static_cast<const char *>(iov_base); }
 
 MDBX_CXX11_CONSTEXPR const char *slice::end_char_ptr() const noexcept { return char_ptr() + length(); }
+
+MDBX_CXX11_CONSTEXPR const char *slice::const_end_char_ptr() const noexcept { return const_char_ptr() + length(); }
 
 MDBX_CXX11_CONSTEXPR char *slice::char_ptr() noexcept { return static_cast<char *>(iov_base); }
 
 MDBX_CXX11_CONSTEXPR char *slice::end_char_ptr() noexcept { return char_ptr() + length(); }
 
+MDBX_CXX11_CONSTEXPR const void *slice::const_data() const noexcept { return iov_base; }
+
 MDBX_CXX11_CONSTEXPR const void *slice::data() const noexcept { return iov_base; }
+
+MDBX_CXX11_CONSTEXPR const byte *slice::const_end() const noexcept { return const_end_byte_ptr(); }
 
 MDBX_CXX11_CONSTEXPR const byte *slice::end() const noexcept { return end_byte_ptr(); }
 

@@ -86,7 +86,7 @@
   `MDBX_UTTERLY_NOSYNC` — выбор делается явно.
 - **Контроль по `boot_id`** при принятии решения об откате слабых мета-страниц — в том числе
   при работе внутри LXC-контейнера.
-- **Защита от некогерентности unified page/buffer cache** (Linux, issue #269): полный workaround,
+- **Защита от некогерентности unified page/buffer cache** (Linux, issue [#269](https://github.com/Mithril-mine/libmdbx/issues/269)): полный workaround,
   внесённый в сериях 0.11.5–0.11.6.
 - **Проверка согласованности файловых систем.** Для неподходящих ФС библиотека либо отказывает
   с явной ошибкой, либо предупреждает; эксклюзивный режим на сетевых шарингах разрешён,
@@ -526,7 +526,7 @@ GC, не вскрывая исходники.
 | 2015–2017 (ReOpenLDAP/ранний) | Форк; базовая надёжность, более длинные ключи, нулевые ключи |
 | ~0.9.x (2019–2021) | API опций; динамические списки; переработанный спилл; refund; C11-атомики; C++ API (0.9.1); `env_delete`, `commit_ex`, `SET_LOWERBOUND` |
 | 0.10.x (2021) | `set/get_option`; прозрачный спилл + LRU; auto-appending split; `get_sysraminfo`; `DISABLE_PAGECHECKS`; статистика page-op |
-| 0.11.x (2021–2022) | `cursor_get_batch`, `SET_UPPERBOUND`; ускорение GC для огромных транзакций; fix incoherent page cache (#269); переезд после удаления GitHub; wchar API; C++ finalized |
+| 0.11.x (2021–2022) | `cursor_get_batch`, `SET_UPPERBOUND`; ускорение GC для огромных транзакций; fix incoherent page cache ([#269](https://github.com/Mithril-mine/libmdbx/issues/269)); переезд после удаления GitHub; wchar API; C++ finalized |
 | 0.12.x (2022–2023) | **Big Foot**; **Troika**; SIMD-поиск (AVX2/AVX512/SSE2/NEON); branchless bsearch; prefault-write; writethrough; merge-тактика; `warmup`; Windows overlapped-I/O; LCK v2; `VALIDATION` |
 | 0.13.x (2023–2025) | Apache-2.0; **парковка/вытеснение**; HSR; DBI sparse/lockfree; `gc_time_limit`; `env_chk` в библиотеке; rename; cursor scan/compare; `resurrect_after_fork`; `NOSTICKYTHREADS`; subpage-опции; `prefer_waf_insteadof_balance`; UUID; большая серия API-расширений |
 | 0.14.x (2025–2026) | **Early GC cleanup**; **явная дефрагментация** + `mdbx_defrag`; `bunch_delete`/`delete_range`; `cache_get`; `txn_clone/refresh/checkpoint/amend/rollback/embark_read`; вложенные read-only; `gc_info`; `split_reserve`; distance/scroll/distribute; Harmony OS/Haiku; без float/`libm`; `MDBX_CHECKING`; branchless + встроенные компараторы; `presync_threshold`; deferred-инвалидация DBI; стабилизация 0.14.x (0.14.3) |

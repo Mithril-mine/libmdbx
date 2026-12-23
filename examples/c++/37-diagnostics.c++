@@ -65,7 +65,9 @@ int main() {
       auto table = txn.open_map(nullptr);
       txn.insert(table, mdbx::slice("last"), mdbx::slice("v"));
       const auto lat = txn.commit_get_latency();
-      std::cout << "commit latency: whole=" << lat.whole << " us\n";
+      /* the library reports the latency in 1/65536-second ticks: convert
+       * them to microseconds (one tick is exactly 15625/1024 us) */
+      std::cout << "commit latency: whole=" << (uint64_t(lat.whole) * 15625 / 1024) << " us\n";
     }
 
     // EN: Integrity check (CLI): mdbx_chk -w <path> [-vvv]

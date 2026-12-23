@@ -85,7 +85,7 @@ The most significant ones are listed below.
   For behavior exactly matching LMDB, a dedicated `MDBX_UTTERLY_NOSYNC` mode exists — the choice is
   explicit.
 - **Boot-id based decisions** when discarding weak meta-pages — including inside an LXC container.
-- **Protection against unified page/buffer cache incoherence** (Linux, issue #269): a full workaround,
+- **Protection against unified page/buffer cache incoherence** (Linux, issue [#269](https://github.com/Mithril-mine/libmdbx/issues/269)): a full workaround,
   landed in the 0.11.5–0.11.6 series.
 - **File-system consistency checks.** For unsuitable file systems the library either fails with an
   explicit error or warns; exclusive mode on network shares is allowed, cooperative read-only too.
@@ -434,7 +434,7 @@ The most significant ones are listed below.
 | 2015–2017 (ReOpenLDAP/early) | Fork; basic reliability, longer keys, zero-length keys |
 | ~0.9.x (2019–2021) | Options API; dynamic lists; reworked spill; refund; C11 atomics; C++ API (0.9.1); `env_delete`, `commit_ex`, `SET_LOWERBOUND` |
 | 0.10.x (2021) | `set/get_option`; transparent spill + LRU; auto-appending split; `get_sysraminfo`; `DISABLE_PAGECHECKS`; page-op statistics |
-| 0.11.x (2021–2022) | `cursor_get_batch`, `SET_UPPERBOUND`; GC speedup for huge transactions; incoherent page-cache fix (#269); post-GitHub removal relocation; wchar API; C++ finalized |
+| 0.11.x (2021–2022) | `cursor_get_batch`, `SET_UPPERBOUND`; GC speedup for huge transactions; incoherent page-cache fix ([#269](https://github.com/Mithril-mine/libmdbx/issues/269)); post-GitHub removal relocation; wchar API; C++ finalized |
 | 0.12.x (2022–2023) | **Big Foot**; **Troika**; SIMD search (AVX2/AVX512/SSE2/NEON); branchless bsearch; prefault-write; writethrough; merge tactic; `warmup`; Windows overlapped I/O; LCK v2; `VALIDATION` |
 | 0.13.x (2023–2025) | Apache-2.0; **parking/ousting**; HSR; DBI sparse/lockfree; `gc_time_limit`; `env_chk` in the library; rename; cursor scan/compare; `resurrect_after_fork`; `NOSTICKYTHREADS`; subpage options; `prefer_waf_insteadof_balance`; UUID; a large series of API extensions |
 | 0.14.x (2025–2026) | **Early GC cleanup**; **explicit defragmentation** + `mdbx_defrag`; `bunch_delete`/`delete_range`; `cache_get`; `txn_clone/refresh/checkpoint/amend/rollback/embark_read`; nested read-only; `gc_info`; `split_reserve`; distance/scroll/distribute; Harmony OS/Haiku; no float/`libm`; `MDBX_CHECKING`; branchless + inlined comparators; `presync_threshold`; deferred DBI invalidation; stabilization of 0.14.x (0.14.3) |

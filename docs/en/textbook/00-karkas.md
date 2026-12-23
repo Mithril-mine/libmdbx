@@ -87,11 +87,11 @@ use" and "how to configure/debug". Length ~100–200 pages._
   the fate of tables; the anti-pattern "a nested transaction in every function"; workaround for lack of
   space; compatibility with WRITEMAP.
 - **Ch. 19. The lock file and interprocess synchronization** — why LCK; implementations (POSIX-2008/2001,
-  SysV, WIN32FILES), why LockFileEx rather than named mutexes; LCK versioning;
+  SysV, WIN32FILES, FUTEX on macOS 14.4+), why LockFileEx rather than named mutexes; LCK versioning;
   recovery after a crash; reader_check; the no-LCK mode.
 - **Ch. 20. Durability and recovery** — two-phase meta (weak/steady); recovery without WAL;
   open for recovery (monotonic numbers, exclusive); boot_id and LXC; page cache incoherence
-  (#269, FORCE_CHECK_MMAP_COHERENCY); mdbx_chk; what survives a power failure per mode.
+  ([#269](https://github.com/Mithril-mine/libmdbx/issues/269), FORCE_CHECK_MMAP_COHERENCY); mdbx_chk; what survives a power failure per mode.
 
 ## Volume IV. Performance and optimization (for experienced readers)
 

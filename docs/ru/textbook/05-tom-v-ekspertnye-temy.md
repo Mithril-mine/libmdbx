@@ -105,7 +105,7 @@
 - `boot_id` учитывается при откате слабых мет; в LXC — общий/отсутствует.
 - `/dev/shm` (tmpfs): создание с запасом; `ENOSPC` от `fallocate()` можно игнорировать;
   с 0.13.8 fallocate защищает от SIGBUS.
-- Page cache: некогерентность unified page cache (#269) — `MDBX_FORCE_CHECK_MMAP_COHERENCY`.
+- Page cache: некогерентность unified page cache ([#269](https://github.com/Mithril-mine/libmdbx/issues/269)) — `MDBX_FORCE_CHECK_MMAP_COHERENCY`.
 - `mincore`/`madvise(MADV_NOHUGEPAGE)` — отказ от THP.
 - Linux < 4.x: `mdbx_env_create()` → `MDBX_INCOMPATIBLE`.
 
@@ -379,7 +379,7 @@ sync/stat/defrag/close`) из потока, не владеющего пишущ
 ### 30.6. Пошаговый алгоритм: повреждение БД
 
 1. `mdbx_chk -w -vvv` — локализовать (мета? дерево? GC? порядок?).
-2. Проверить среду: `boot_id` (LXC?), некогерентность page cache (#269, `incoherence`).
+2. Проверить среду: `boot_id` (LXC?), некогерентность page cache ([#269](https://github.com/Mithril-mine/libmdbx/issues/269), `incoherence`).
 3. Повреждена одна мета → `mdbx_chk -1/-2` + `-T` (переключиться на валидную).
 4. `MDBX_WANNA_RECOVERY` → read-write или `mdbx_env_open_for_recovery()` (с 0.12.7 не изменяет базу).
 5. Recovery-проверки безопасны; восстановление из бэкапа (`mdbx_copy`).

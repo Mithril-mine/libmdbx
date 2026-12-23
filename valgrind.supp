@@ -584,12 +584,12 @@
 
 # A fork()ed child that dies by design - the crash/durability scenarios kill
 # the child while it holds an open environment, and the fork-vs-locks
-# scenarios (gh0329/gh0324) leave the child with an environment inherited
-# from the multi-threaded parent - exits while its env's basal pools are
-# still anchored: the mappings and the lck region keep interior pointers,
-# but nothing will ever run mdbx_env_close() in that process. This is the
-# scenario itself, not a leak (the same reason the smoke_fault framework
-# substitutes txn_abort for SIGKILL under Valgrind, see
+# scenarios (fork-env-locks-gh0329/fork-mutex-child-gh0324) leave the child
+# with an environment inherited from the multi-threaded parent - exits while
+# its env's basal pools are still anchored: the mappings and the lck region
+# keep interior pointers, but nothing will ever run mdbx_env_close() in that
+# process. This is the scenario itself, not a leak (the same reason the
+# smoke-fault framework substitutes txn_abort for SIGKILL under Valgrind, see
 # tests/framework/test.c++). Valgrind classifies such blocks as "possibly
 # lost"; the "definitely lost" ones stay reported (and failing) as they
 # should. Two variants for the LTO/non-LTO stack shapes.
@@ -635,7 +635,8 @@
 }
 
 # A fork() of a multi-threaded parent racing its own churn thread (the
-# gh0329 scenario) can inherit a transiently-unanchored allocation: e.g. the
+# fork-env-locks-gh0329 scenario) can inherit a transiently-unanchored
+# allocation: e.g. the
 # DBI-name clone between its malloc() (dbi.c) and the hook into
 # env->kvs[].name a few statements later. The parent owns and frees that
 # block correctly; only the fork-made copy is stranded in the dying child,
@@ -644,7 +645,7 @@
 # leak of such a clone inside a forked child would be hidden) is accepted
 # for this alloc path alone.
 {
-   gh0329-fork-inherited-dbi-name-clone
+   fork-env-locks-gh0329
    Memcheck:Leak
    match-leak-kinds: definite
    fun:*alloc

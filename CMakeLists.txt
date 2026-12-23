@@ -154,6 +154,18 @@ if(NOT ((DEFINED BUILD_TESTING AND NOT BUILD_TESTING) OR (DEFINED MDBX_ENABLE_TE
   include(CTest)
   option(MDBX_ENABLE_TESTS "Build MDBX tests" ${BUILD_TESTING})
 endif()
+# With BUILD_TESTING=OFF the declaration above is skipped and the variable
+# would stay undefined, while the default of the test-related MDBX_PROBES
+# option below expands it (see `@anchor:cmake-mdbx-probes-option`): an
+# empty expansion drops the `add_option()` argument and breaks the
+# configure.
+set_if_undefined(MDBX_ENABLE_TESTS OFF)
+
+# The examples build with the tests: ON in the amalgamated sources (the
+# dist gate compiles and runs them as the extra control level), OFF for
+# the development builds by default to save the build time and the
+# artifacts; opt-in via -DMDBX_BUILD_EXAMPLES=ON.
+option(MDBX_BUILD_EXAMPLES "Build MDBX examples" ${MDBX_AMALGAMATED_SOURCE})
 
 # Try to find a C++ compiler unless sure that this is unnecessary.
 if(NOT CMAKE_CXX_COMPILER_LOADED)
@@ -412,6 +424,7 @@ if(NOT DEFINED MDBX_C_STANDARD)
   endif()
 endif()
 
+# @anchor: cmake-ntdll-extra-import-lib
 if(WIN32 AND EXISTS "${MDBX_SOURCE_DIR}/ntdll.def")
   if(MSVC)
     if(NOT MSVC_LIB_EXE)
@@ -577,6 +590,8 @@ cmake_dependent_option(
 add_option(MDBX TXN_CHECKOWNER "Checking transaction matches the calling thread inside libmdbx's API" ON)
 add_option(MDBX ENV_CHECKPID "Checking PID inside libmdbx's API against reuse DB environment after the fork()" AUTO)
 mark_as_advanced(MDBX_ENV_CHECKPID)
+add_option(MDBX ARCH_TSO "The target architecture provides the TSO memory model (x86/SPARC); today informational only - the meta commit is stepped on every architecture" AUTO)
+mark_as_advanced(MDBX_ARCH_TSO)
 if(${CMAKE_SYSTEM_NAME} STREQUAL "Linux")
   add_option(MDBX DISABLE_GNU_SOURCE "Don't use GNU/Linux libc extensions" OFF)
   mark_as_advanced(MDBX_DISABLE_GNU_SOURCE)
@@ -616,7 +631,7 @@ add_option(
   ${MDBX_AVOID_MSYNC_DEFAULT})
 add_option(MDBX MMAP_NEEDS_JOLT "Assume system needs explicit syscall to sync/flush/write modified mapped memory" AUTO)
 mark_as_advanced(MDBX_MMAP_NEEDS_JOLT)
-add_option(MDBX LOCKING "Locking method (Windows=-1, SystemV=5, POSIX=1988, POSIX=2001, POSIX=2008)" AUTO)
+add_option(MDBX LOCKING "Locking method (Windows=-1, SystemV=5, POSIX=1988, POSIX=2001, POSIX=2008, Futex=6)" AUTO)
 mark_as_advanced(MDBX_LOCKING)
 add_option(MDBX AVOID_FTOK "Use own collision-resistant key derivation for System V IPC instead of the system ftok()" OFF)
 mark_as_advanced(MDBX_AVOID_FTOK)
@@ -640,6 +655,16 @@ add_option(
 mark_as_advanced(MDBX_ENABLE_EXCLUSIVE_FASTPATH)
 add_option(MDBX ENABLE_BIGFOOT
            "Chunking long list of retired pages during huge transactions commit to avoid use sequences of pages" ON)
+add_option(
+  MDBX META_RW_ALIAS
+  "Commit the metas through a read-write alias of the meta pages instead of the two-write pwrite protocol (one buffered write of a meta page less per commit, at the cost of the wild-write protection; two failure-mode costs: a failed alias reattach or re-placement retires the alias - an ERROR is logged and the environment degrades to the two-write pwrite protocol, a system-placed alias can cap further raises)"
+  ON)
+mark_as_advanced(MDBX_META_RW_ALIAS)
+cmake_dependent_option(
+  MDBX_META_RW_GUARD
+  "Place the read-write meta alias inside a guarded span of inaccessible pages (a debugging aid)" ON
+  MDBX_META_RW_ALIAS OFF)
+mark_as_advanced(MDBX_META_RW_GUARD)
 add_option(MDBX ENABLE_PGOP_STAT "Gathering statistics on pages modification operations" ON)
 add_option(MDBX ENABLE_PROFGC "Profiling of GC search and updates" OFF)
 add_option(MDBX ENABLE_PGET_STAT "Gathering the number of page get operations for each transaction" ON)
@@ -762,6 +787,7 @@ endif()
 
 # sources list
 set(LIBMDBX_PUBLIC_HEADERS mdbx.h)
+# @anchor: cmake-libmdbx-sources-list
 set(LIBMDBX_SOURCES mdbx.h "${CMAKE_CURRENT_BINARY_DIR}/config-cmake.h")
 if(MDBX_AMALGAMATED_SOURCE)
   list(APPEND LIBMDBX_SOURCES mdbx.c)
@@ -788,6 +814,7 @@ if(WIN32
     AND NOT MDBX_NATIVE_SEH)
   if(MSVC)
     enable_language(ASM_MASM)
+    # @anchor: cmake-windows-safeseh-objects
     add_library(mdbx_safeseh OBJECT "${MDBX_SOURCE_DIR}/windows-safeseh-masm.asm")
     set_target_properties(mdbx_safeseh PROPERTIES COMPILE_OPTIONS "/safeseh")
   else()
@@ -891,25 +918,9 @@ set_target_properties(mdbx-static PROPERTIES PUBLIC_HEADER "${LIBMDBX_PUBLIC_HEA
 target_compile_definitions(mdbx-static PRIVATE MDBX_BUILD_SHARED_LIBRARY=0)
 target_setup_options(mdbx-static)
 
-# Compile-cell for the MDBX_ENABLE_BUNCHES_REMOVAL=0 build option (the
-# verification campaign defect bunches-removal-off-build-break, issue #485): a build-only library
-# target, never linked into anything and not part of the default build.
-# The option is defective on master (src/tree-ops.c still calls the
-# cursor_pop() function renamed to cursor_eject()), so the cell is opt-in:
-# a dedicated CI configuration enables it and builds the
-# mdbx-bunches-removal-off target, which turns green together with the
-# bunches-removal-off-build-break fix and then guards the option permanently.
-option(MDBX_CHECK_BUNCHES_REMOVAL_OFF
-       "Compile-check the library with MDBX_ENABLE_BUNCHES_REMOVAL=0 (build-only, guards the bunches-removal-off-build-break fix)" OFF)
-mark_as_advanced(MDBX_CHECK_BUNCHES_REMOVAL_OFF)
-if(MDBX_CHECK_BUNCHES_REMOVAL_OFF)
-  add_library(mdbx-bunches-removal-off STATIC EXCLUDE_FROM_ALL ${LIBMDBX_SOURCES})
-  target_compile_definitions(mdbx-bunches-removal-off PRIVATE MDBX_BUILD_SHARED_LIBRARY=0
-                                                                MDBX_ENABLE_BUNCHES_REMOVAL=0)
-  target_setup_options(mdbx-bunches-removal-off)
-endif()
 libmdbx_setup_libs(mdbx-static INTERFACE)
 if(MDBX_BUILD_SHARED_LIBRARY)
+  # @anchor: cmake-mdbx-static-output-name
   set_target_properties(mdbx-static PROPERTIES OUTPUT_NAME mdbx-static)
   set(MDBX_LIBRARY mdbx)
 else()
@@ -1036,6 +1047,7 @@ endif()
 # build mdbx-tools
 if(MDBX_BUILD_TOOLS)
   if(MDBX_AMALGAMATED_SOURCE)
+    # @anchor: cmake-wingetopt-sources
     set(WINGETOPT_SRC ${MDBX_SOURCE_DIR}/mdbx-wingetopt.h)
   else()
     set(WINGETOPT_SRC ${MDBX_SOURCE_DIR}/tools/wingetopt.c ${MDBX_SOURCE_DIR}/tools/wingetopt.h)
@@ -1300,13 +1312,16 @@ endforeach(item)
 
 # provide config-cmake.h for library build info
 file(REMOVE "${MDBX_SOURCE_DIR}/config-cmake.h")
+# @anchor: cmake-configure-config-cmake
 configure_file("${MDBX_SOURCE_DIR}/config.h.in" "${CMAKE_CURRENT_BINARY_DIR}/config-cmake.h" ESCAPE_QUOTES)
 add_definitions(-DMDBX_CONFIG_H="${CMAKE_CURRENT_BINARY_DIR}/config-cmake.h")
 
 # ######################################################################################################################
 
 if(MDBX_ENABLE_TESTS)
-  add_subdirectory(examples)
+  if(MDBX_BUILD_EXAMPLES)
+    add_subdirectory(examples)
+  endif()
 endif()
 
 # ######################################################################################################################
